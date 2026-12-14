@@ -1,0 +1,24 @@
+# rsync exclude list for the riva (Redmi 5A) diet iOS 16.7.16 root.
+# Used by tools/mkiosroot.sh via MKIOSROOT_EXCLUDE; patterns are anchored to
+# each copied root (OS, SystemOS cryptex, AppOS cryptex).
+# Only things nothing on this board can use: no DriverKit, no Siri voices,
+# no debug symbols. Wallpaper, LinguisticData (keyboard) and core apps stay.
+
+# dyld cache symbol files (~600 MB), only for symbolication
+/System/Library/Caches/com.apple.dyld/*.symbols
+# DriverKit runtime + its own dyld cache (~600 MB): no dexts on this kernel
+/System/DriverKit/
+# Siri / VoiceOver voices
+/System/Library/VoiceServices/
+/System/Library/TTSPlugins/
+# optional stock apps (re-downloadable on a real iPhone)
+/Applications/Tips.app/
+/Applications/News.app/
+/Applications/Stocks.app/
+/Applications/Podcasts.app/
+/Applications/Books.app/
+/Applications/Fitness.app/
+/Applications/Magnifier.app/
+/Applications/Translate.app/
+/Applications/MobileStore.app/
+/Applications/TVRemote.app/

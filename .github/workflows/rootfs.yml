@@ -1,0 +1,110 @@
+name: riva-ios16-rootfs
+
+on:
+  push:
+    branches: [riva]
+    paths:
+      - '.github/workflows/rootfs.yml'
+  workflow_dispatch:
+    inputs:
+      image_size:
+        description: 'HFS+ rootfs image size (must fit inside riva userdata 10109 MiB)'
+        required: true
+        default: '9600M'
+
+jobs:
+  build-rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /usr/local/share/boost
+          df -h
+
+      - name: Checkout ios-riva
+        uses: actions/checkout@v4
+
+      - name: Install dependencies and build apfs-fuse
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q \
+            hfsprogs android-sdk-libsparse-utils zstd curl rsync unzip \
+            cmake build-essential git libfuse3-dev libbz2-dev zlib1g-dev libattr1-dev
+          sudo modprobe hfsplus || (sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe hfsplus)
+          git clone --depth 1 --recurse-submodules https://github.com/sgan81/apfs-fuse.git /tmp/apfs-fuse
+          cmake -S /tmp/apfs-fuse -B /tmp/apfs-fuse/build
+          cmake --build /tmp/apfs-fuse/build -j"$(nproc)"
+          sudo install -m 0755 /tmp/apfs-fuse/build/apfs-fuse /usr/local/bin/apfs-fuse
+          rm -rf /tmp/apfs-fuse
+
+      - name: Fetch iOS 16.7.16 (20H392) OS + SystemOS + AppOS DMGs from Apple CDN
+        run: |
+          IPSW_URL='https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw'
+          mkdir -p /tmp/ipsw
+          python3 tools/remotezip.py "$IPSW_URL" BuildManifest.plist /tmp/ipsw
+          python3 - <<'PY' > /tmp/ipsw/dmgs.env
+          import plistlib
+          m = plistlib.load(open('/tmp/ipsw/BuildManifest.plist', 'rb'))
+          # Pick the first Restore identity (D22AP / iPhone10,3 or D221AP / iPhone10,6)
+          bi = m['BuildIdentities'][0]['Manifest']
+          os_dmg = bi['OS']['Info']['Path']
+          sysos_dmg = bi['Cryptex1,SystemOS']['Info']['Path']
+          appos_dmg = bi['Cryptex1,AppOS']['Info']['Path']
+          print(f'OS_DMG={os_dmg}')
+          print(f'SYSOS_DMG={sysos_dmg}')
+          print(f'APPOS_DMG={appos_dmg}')
+          PY
+          cat /tmp/ipsw/dmgs.env
+          source /tmp/ipsw/dmgs.env
+          python3 tools/remotezip.py "$IPSW_URL" "$OS_DMG" /tmp/ipsw
+          python3 tools/remotezip.py "$IPSW_URL" "$SYSOS_DMG" /tmp/ipsw
+          python3 tools/remotezip.py "$IPSW_URL" "$APPOS_DMG" /tmp/ipsw
+          ls -lh /tmp/ipsw/*.dmg
+          df -h
+
+      - name: Build diet HFS+ iOS 16.7.16 rootfs and apply sweet-root-tweaks
+        run: |
+          source /tmp/ipsw/dmgs.env
+          mkdir -p /tmp/out /tmp/mnt
+          MKIOSROOT_EXCLUDE="$PWD/tools/riva-root-exclude.txt" \
+            bash tools/mkiosroot.sh \
+            "/tmp/ipsw/$OS_DMG" \
+            "/tmp/ipsw/$SYSOS_DMG" \
+            "/tmp/ipsw/$APPOS_DMG" \
+            /tmp/out/iosroot-riva.img \
+            "${{ inputs.image_size }}"
+          # Free the source DMGs immediately to keep plenty of disk space for sparse + zstd
+          rm -rf /tmp/ipsw
+          df -h
+
+          # Apply SWEET bring-up tweaks (bypass Setup, skip 1-hr migration, disable CommCenter/VirtualAudio, BKNoWatchdogs)
+          sudo mount -t hfsplus -o loop,force /tmp/out/iosroot-riva.img /tmp/mnt
+          sudo python3 tools/sweet-root-tweaks.py /tmp/mnt
+          df -h /tmp/mnt
+          sync
+          sudo umount /tmp/mnt
+          fsck.hfsplus -f -y /tmp/out/iosroot-riva.img | grep -v 'Illegal name' || true
+          fsck.hfsplus -f -n /tmp/out/iosroot-riva.img
+
+      - name: Convert to Android sparse image and compress with zstd
+        run: |
+          mkdir -p dist
+          img2simg /tmp/out/iosroot-riva.img /tmp/out/iosroot-riva.simg
+          rm -f /tmp/out/iosroot-riva.img
+          ls -lh /tmp/out/iosroot-riva.simg
+          sha256sum /tmp/out/iosroot-riva.simg > dist/iosroot-riva.simg.sha256
+          zstd -3 -T0 /tmp/out/iosroot-riva.simg -o dist/iosroot-riva.simg.zst
+          rm -f /tmp/out/iosroot-riva.simg
+          ls -lh dist/
+          cat dist/iosroot-riva.simg.sha256
+
+      - name: Upload riva iOS 16.7.16 sparse rootfs artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: riva-ios16-rootfs
+          path: |
+            dist/iosroot-riva.simg.zst
+            dist/iosroot-riva.simg.sha256
+          retention-days: 7
+          if-no-files-found: error

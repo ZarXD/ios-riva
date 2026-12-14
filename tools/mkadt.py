@@ -89,8 +89,10 @@ def build(seed=None, qemu=False, native=False):
         ('crypto-hash-method', cstr('sha2-384')),
         # MobileGestalt's screen class: display-scale (u32, default 0) comes
         # from /chosen, the pixel size from IOMobileFramebuffer.
-        # Santoni 720x1280 @2x = 360x640 points.
-        ('display-scale', u32(2)),
+        # Presented as the iPhone X, 1125x2436 = 375x812 points @3x (the
+        # kernel scales it onto the 720x1280 panel, 0145); --native: 720x1280
+        # @2x = 360x640 points.
+        ('display-scale', u32(2 if native else 3)),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
         # files), so e.g. DataMigration never records LastSystemVersion and

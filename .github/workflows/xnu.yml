@@ -122,7 +122,7 @@ jobs:
           if [ ! -f build.log ]; then
             echo "no build.log (build never started)"; exit 0
           fi
-          if grep -E 'Skipping patch .*014[234]-santoni' build.log; then
+          if grep -E 'Skipping patch .*01[4-9][0-9]-santoni' build.log; then
             echo "::error::a Santoni storage patch was skipped by the build"
             exit 1
           fi
@@ -187,7 +187,18 @@ jobs:
       - name: Deps
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q clang lld llvm python3
+          sudo apt-get install -y -q clang lld llvm python3 lzfse curl
+
+      - name: D22AP device tree (/product node for santoni.adt)
+        run: |
+          # MobileGestalt reads the iPhone X product properties from /product;
+          # tools/mkadt.py copies them from the real D22AP tree (Apple
+          # artifact, fetched from the IPSW in CI, never committed).
+          IPSW_URL='https://updates.cdn-apple.com/2025FallFCS/fullrestores/122-77006/1158E502-D76D-4226-AA06-ED5E30CD1111/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw'
+          mkdir -p research/ipsw-x
+          python3 tools/remotezip.py "$IPSW_URL" DeviceTree.d22ap.im4p research/ipsw-x
+          python3 tools/adt.py unwrap research/ipsw-x/Firmware/all_flash/DeviceTree.d22ap.im4p research/ipsw-x/d22ap.adt
+          python3 tools/adt.py dump research/ipsw-x/d22ap.adt | grep -A3 '^  product {' || { echo "::error::no /product in d22ap.adt"; exit 1; }
 
       - uses: actions/download-artifact@v4
         with:
@@ -199,13 +210,14 @@ jobs:
           ls -la xnu/out
           cd shim
           bash build.sh ../xnu/out/kernel.development.santoni
-          sha256sum out/shim-boot.img | tee out/shim-boot.img.sha256
+          sha256sum out/shim-boot.img out/shim-boot-ios.img | tee out/shim-boot.img.sha256
 
       - uses: actions/upload-artifact@v4
         with:
           name: riva-shim-boot
           path: |
             shim/out/shim-boot.img
+            shim/out/shim-boot-ios.img
             shim/out/shim-boot.img.sha256
             shim/out/santoni.adt
           if-no-files-found: error

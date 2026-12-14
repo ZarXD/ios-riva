@@ -65,7 +65,10 @@ mounts=("$work/root" "${mounts[@]}")
 copy() {
 	echo "copying $1 -> ${2#"$work/root"}"
 	sudo mkdir -p "$2"
-	sudo rsync -aH --numeric-ids "$1/" "$2/"
+	# MKIOSROOT_EXCLUDE: rsync filter file (riva: tools/riva-root-exclude.txt)
+	# so a diet root fits a small userdata partition. Applied while copying:
+	# blocks of files deleted afterwards would still be in the sparse image.
+	sudo rsync -aH --numeric-ids ${MKIOSROOT_EXCLUDE:+--exclude-from="$MKIOSROOT_EXCLUDE"} "$1/" "$2/"
 }
 copy "$work/os/root" "$work/root"
 copy "$work/sysos/root" "$work/root/private/preboot/Cryptexes/OS"

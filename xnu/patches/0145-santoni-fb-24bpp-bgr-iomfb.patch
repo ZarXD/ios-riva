@@ -1,0 +1,335 @@
+From: ZarXD <zarxd@users.noreply.github.com>
+Subject: [PATCH] santoni-0145: 24-bit BGR panel for AppleCLCD, no SM6225 MDP/DSI MMIO
+
+riva (MSM8917) / santoni (MSM8937): LK leaves a packed 24-bit 720x1280
+framebuffer (stride 2160). AppleCLCD refused it (rowBytes < width * 4) and
+then mapped SM6225 MDP/DSI/INTF registers that are unassigned here.
+
+- accept 24-bit panels on SANTONI; default surface is 32-bit RAM
+- compose layers into a cached 24-bit buffer, uniformly scaled from the
+  presented 1125x2436 (591x1280 letterboxed), one WC copy to the panel
+- sweetfb_rgb=1 swaps the byte order if the panel wants RGB
+- skip VIG0/CTL0/DSI0/INTF1 mappings on SANTONI
+- 24-bit power-off fade
+- SweetSurface: 256 MiB wired cap on SANTONI (640 MiB managed RAM)
+
+---
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 6f29fba..f209ccf 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -204,6 +204,24 @@ public:
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	/*
++	 * riva/santoni (MSM8917/MSM8937): LK leaves a packed 24-bit framebuffer
++	 * (720x1280, stride 2160) that the MDP scans by itself. iOS only knows
++	 * 32-bit surfaces, so layers are composed into a cached 24-bit back
++	 * buffer, scaled uniformly from the presented size (letterboxed), and
++	 * copied to the panel in one pass.
++	 */
++	bool          fPacked24;
++	bool          fSwapRB;        /* sweetfb_rgb=1: panel wants R,G,B bytes */
++	uint8_t      *fPanel;         /* kernel mapping of the 24-bit panel memory */
++	uint32_t      fPanelStride;
++	IOMemoryMap  *fPanelMap;
++	IOBufferMemoryDescriptor *fBack24;   /* cached composition buffer */
++	IOBufferMemoryDescriptor *fDefault;  /* backing of the default surface */
++	int32_t      *fLx;            /* panel x -> presented x, -1 = letterbox */
++	int32_t      *fLy;            /* panel y -> presented y */
++	bool          setupPacked24(void);
++	void          presentPacked24(const uint8_t *rec);
+ };
+ 
+ /*
+@@ -274,7 +292,12 @@ AppleCLCD::start(IOService *provider)
+ 	fWidth = (uint32_t)video.v_width;
+ 	fHeight = (uint32_t)video.v_height;
+ 	fRowBytes = (uint32_t)video.v_rowBytes;
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	fPacked24 = fRowBytes >= fWidth * 3 && fRowBytes < fWidth * 4;
++	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 3) {
++#else
+ 	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fRowBytes < fWidth * 4) {
++#endif
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
+@@ -291,8 +314,16 @@ AppleCLCD::start(IOService *provider)
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+-	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+-	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	if (fPacked24) {
++		/* fSurface/fPixels: a 32-bit shadow; the panel is fPanel (setupPacked24) */
++		if (!setupPacked24()) {
++			IOLog("SWEET FB: 24-bit panel setup failed\n");
++			return false;
++		}
++	} else {
++		fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
++		fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	}
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
+ 		IOLog("SWEET FB: setup failed\n");
+@@ -305,9 +336,20 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: no vsync timer\n");
+ 		return false;
+ 	}
++#if !defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	fVig0 = (volatile uint32_t *)ml_io_map(0x05e05000, 0x1000);
+ 	fCtl0 = (volatile uint32_t *)ml_io_map(0x05e02000, 0x1000);
+ 	fDsi = (volatile uint8_t *)ml_io_map(0x05e94000, 0x1000);
++#else
++	/*
++	 * SM6225 MDP VIG0/CTL0/DSI0 addresses: unassigned on MSM8917/MSM8937
++	 * (MDP is at 0x1a00000 there), a read faults the board. No direct
++	 * scanout, no DCS brightness: the copy path and LK's panel setup only.
++	 */
++	fVig0 = NULL;
++	fCtl0 = NULL;
++	fDsi = NULL;
++#endif
+ 	fDsiBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
+ 	fDsiBufPhys = fDsiBuf ? fDsiBuf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+@@ -350,7 +392,11 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	OSSafeReleaseNULL(accel);
+ 	/* dpu sm6115 catalog: intf_1 at mdp+0x6a800, mdp at 0x5e01000 */
++#if !defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	fIntf1 = (volatile uint32_t *)ml_io_map(0x05e6b000, 0x1000);
++#else
++	fIntf1 = NULL;
++#endif
+ 	if (fIntf1 != NULL) {
+ 		volatile uint32_t *r = fIntf1 + 0x800 / 4;
+ 		r[0x0a8 / 4] = 0x3;     /* FRAME_LINE_COUNT_EN */
+@@ -472,7 +518,15 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 			fb->fFadeStep = step + 1;
+ 		}
+ 		IOLockUnlock(fb->fLock);
+-		if (step <= 6) {
++		if (step <= 6 && fb->fPacked24) {
++			/* packed 24-bit panel: halve each byte of the visible rows */
++			for (uint32_t y = 0; y < fb->fHeight; y++) {
++				volatile uint8_t *row = fb->fPanel + (uint64_t)y * fb->fPanelStride;
++				for (uint32_t x = 0; x < fb->fWidth * 3; x++) {
++					row[x] = step < 6 ? (uint8_t)(row[x] >> 1) : 0;
++				}
++			}
++		} else if (step <= 6) {
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
+ 				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
+ 				for (uint32_t x = 0; x < fb->fWidth; x++) {
+@@ -951,6 +1005,10 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	if (fPacked24) {
++		presentPacked24(rec);
++		return;
++	}
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -1031,6 +1089,175 @@ AppleCLCD::present(const uint8_t *rec)
+ 	}
+ }
+ 
++/*
++ * riva/santoni: map the 24-bit panel, allocate the cached composition buffer
++ * and the 32-bit default surface, and build the scaling tables. The presented
++ * size (1125x2436 unless sweetfb_native=1) is scaled uniformly to the panel
++ * height and centered: 1125x2436 -> 591x1280 with 64-pixel side bars, so
++ * nothing of the iPhone X layout is cropped and nothing is stretched.
++ */
++bool
++AppleCLCD::setupPacked24(void)
++{
++	int rgb = 0;
++	PE_parse_boot_argn("sweetfb_rgb", &rgb, sizeof(rgb));
++	fSwapRB = rgb != 0;
++	fPanelStride = fRowBytes;
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(fPhys,
++	    round_page((uint64_t)fPanelStride * fHeight), kIODirectionInOut);
++	if (md == NULL) {
++		return false;
++	}
++	fPanelMap = md->map(kIOMapWriteCombineCache);
++	md->release();
++	if (fPanelMap == NULL) {
++		return false;
++	}
++	fPanel = (uint8_t *)fPanelMap->getVirtualAddress();
++
++	vm_size_t back = (vm_size_t)fWidth * 3 * fHeight;
++	fBack24 = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, back, page_size);
++	fLx = (int32_t *)IOMallocData(sizeof(int32_t) * fWidth);
++	fLy = (int32_t *)IOMallocData(sizeof(int32_t) * fHeight);
++	if (fBack24 == NULL || fLx == NULL || fLy == NULL) {
++		return false;
++	}
++	/* start from what LK and the early console left on the panel */
++	for (uint32_t y = 0; y < fHeight; y++) {
++		memcpy((uint8_t *)fBack24->getBytesNoCopy() + (uint64_t)y * fWidth * 3,
++		    fPanel + (uint64_t)y * fPanelStride, (size_t)fWidth * 3);
++	}
++
++	/* uniform scale to the panel height (or width, whichever is tighter) */
++	uint32_t outW = fWidth, outH = fHeight;
++	if ((uint64_t)fLogicalW * fHeight > (uint64_t)fWidth * fLogicalH) {
++		outH = (uint32_t)((uint64_t)fLogicalH * fWidth / fLogicalW);
++	} else {
++		outW = (uint32_t)((uint64_t)fLogicalW * fHeight / fLogicalH);
++	}
++	uint32_t padX = (fWidth - outW) / 2, padY = (fHeight - outH) / 2;
++	for (uint32_t x = 0; x < fWidth; x++) {
++		fLx[x] = (x < padX || x >= padX + outW) ? -1 :
++		    (int32_t)((uint64_t)(x - padX) * fLogicalW / outW);
++	}
++	for (uint32_t y = 0; y < fHeight; y++) {
++		fLy[y] = (y < padY || y >= padY + outH) ? -1 :
++		    (int32_t)((uint64_t)(y - padY) * fLogicalH / outH);
++	}
++	/* centre-aligned presentation: no panel window offset in the copy path */
++	fOffX = fOffY = 0;
++
++	/*
++	 * Default surface (GetLayerDefaultSurface): 32-bit BGRA, physically
++	 * contiguous RAM, never scanned. Swaps naming it are skipped in present().
++	 */
++	uint32_t stride = fWidth * 4;
++	fDefault = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous,
++	    round_page((uint64_t)stride * fHeight), 0x00000000fffff000ull);
++	if (fDefault == NULL) {
++		return false;
++	}
++	bzero(fDefault->getBytesNoCopy(), fDefault->getLength());
++	uint64_t pa = fDefault->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
++	fSurface = sweet_surface_create_physical(pa, fWidth, fHeight, stride, SWEET_FB_FORMAT_BGRA);
++	fPixels = fSurface != NULL ? (uintptr_t)fDefault->getBytesNoCopy() : 0;
++	IOLog("SWEET FB: 24-bit panel %ux%u stride %u at 0x%llx, %ux%u presented as %ux%u at +%u,+%u%s\n",
++	    fWidth, fHeight, fPanelStride, fPhys, fLogicalW, fLogicalH, outW, outH, padX, padY,
++	    fSwapRB ? " (RGB)" : " (BGR)");
++	return fSurface != NULL;
++}
++
++void
++AppleCLCD::presentPacked24(const uint8_t *rec)
++{
++	uint32_t mask = get32(rec, 0x104);
++	uint8_t *back = (uint8_t *)fBack24->getBytesNoCopy();
++	uint32_t bstride = fWidth * 3;
++	bool cleared = false;
++	const int bi = fSwapRB ? 2 : 0, ri = fSwapRB ? 0 : 2;
++
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		uint32_t id = get32(rec, 0x54 + 4 * layer);
++		const uint8_t *a = rec + 0x64 + 16 * layer;
++		const uint8_t *b = rec + 0xc4 + 16 * layer;
++		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++
++		if (!(mask & (1u << layer)) || id == 0) {
++			continue;
++		}
++		SweetSurface *s = sweet_surface_copy(id);
++		if (sweet_fb_swaps_logged < 16) {
++			sweet_fb_swaps_logged++;
++			IOLog("SWEET FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d b %d,%d %dx%d (24-bit)\n",
++			    get32(rec, 0x50), layer, id, s ? s->width : 0, s ? s->height : 0,
++			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, dx, dy, w, h);
++		}
++		if (s == NULL || s == fSurface) {
++			OSSafeReleaseNULL(s);
++			continue;
++		}
++		uintptr_t src = s->kernelAddress();
++		if (w <= 0 || h <= 0) {
++			w = (int32_t)s->width;
++			h = (int32_t)s->height;
++		}
++		if (sx < 0 || sy < 0) {
++			sx = sy = 0;
++		}
++		if (dx < 0 || dy < 0) {
++			dx = dy = 0;
++		}
++		if (w > (int32_t)s->width - sx) {
++			w = (int32_t)s->width - sx;
++		}
++		if (h > (int32_t)s->height - sy) {
++			h = (int32_t)s->height - sy;
++		}
++		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
++		    (uint64_t)(sx + w) * 4;
++		if (src == 0 || w <= 0 || h <= 0 || s->bytesPerElement != 4 ||
++		    s->elementWidth != 1 || s->elementHeight != 1 ||
++		    s->memory == NULL || last > s->memory->getLength()) {
++			s->release();
++			continue;
++		}
++		if (!cleared) {
++			bzero(back, (size_t)bstride * fHeight);  /* letterbox bars */
++			cleared = true;
++		}
++		const uint8_t *base = (const uint8_t *)src + s->offset;
++		for (uint32_t y = 0; y < fHeight; y++) {
++			int32_t ly = fLy[y] - dy;
++			if (fLy[y] < 0 || ly < 0 || ly >= h) {
++				continue;
++			}
++			const uint8_t *srow = base + (uint64_t)(sy + ly) * s->bytesPerRow;
++			uint8_t *drow = back + (uint64_t)y * bstride;
++			for (uint32_t x = 0; x < fWidth; x++) {
++				int32_t lx = fLx[x] - dx;
++				if (fLx[x] < 0 || lx < 0 || lx >= w) {
++					continue;
++				}
++				const uint8_t *p = srow + (uint64_t)(sx + lx) * 4;   /* B G R A */
++				drow[x * 3 + bi] = p[0];
++				drow[x * 3 + 1] = p[1];
++				drow[x * 3 + ri] = p[2];
++			}
++		}
++		s->release();
++	}
++	if (!cleared) {
++		return;
++	}
++	/* one sequential pass into the write-combined panel memory */
++	for (uint32_t y = 0; y < fHeight; y++) {
++		memcpy(fPanel + (uint64_t)y * fPanelStride, back + (uint64_t)y * bstride, bstride);
++	}
++}
++
+ bool
+ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 19ef8ab..7fcfd2c 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -94,7 +94,16 @@ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
+ static uint32_t      sweet_surface_next_id = 1;
+ static uint32_t      sweet_surface_creates_logged;
+ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++/*
++ * riva/santoni: xnu manages 640 MiB of the 2 GiB. 1.5 GiB of wired surfaces
++ * would let CoreAnimation starve the VM before jetsam reacts; 256 MiB is
++ * ~25 full-screen 1125x2436 BGRA buffers, plenty for the CPU renderer.
++ */
++#define SWEET_SURFACE_WIRED_MAX         (256ull << 20)
++#else
+ #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
++#endif
+ 
+ /* topaz scanout: at most 6 contiguous 16 MiB surfaces */
+ #define SWEET_SCANOUT_SLOT      (16u << 20)

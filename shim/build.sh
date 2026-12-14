@@ -44,6 +44,7 @@ python3 ../tools/mkinit.py out/santoni-init.o out/init.macho
 # Ramdisk: an xnu payload (tools/mkpayload.py) if given as $1, else an empty
 # newc cpio -> diagnostics.
 RAMDISK="out/ramdisk.bin"
+RAMDISK_IOS=""
 if [ -n "$PAYLOAD" ]; then
 	magic=$(python3 -c "import sys; f=open(sys.argv[1],'rb'); b=f.read(4); print(b.hex())" "$PAYLOAD" 2>/dev/null || true)
 	if [ "$magic" = "cffaedfe" ] || [ "$magic" = "feedfacf" ]; then
@@ -52,6 +53,11 @@ if [ -n "$PAYLOAD" ]; then
 		CMDLINE="debug=0x14e serial=3 disable_kprintf_output=0 -enable_kprintf_spam sweetfb_native=1 sweetcpufreq=0 sweetbattery=0 rd=md0 -v keepsyms=1 santoni"
 		python3 ../tools/mkpayload.py "$PAYLOAD" out/santoni.adt out/payload.bin --cmdline "$CMDLINE" --ramdisk out/init.macho
 		RAMDISK="out/payload.bin"
+		# Phase 5: the real iOS 16.7.16 root (HFS+ on userdata, rootfs.yml),
+		# presented as the iPhone X 1125x2436 and scaled onto the panel (0145).
+		CMDLINE_IOS="debug=0x14e serial=3 disable_kprintf_output=0 -enable_kprintf_spam -noprogress cpus=1 keepsyms=1 rd=emmcroot0 emmcrw=1 rootrw=1 sweetlog=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 sweetcpufreq=0 sweetbattery=0 sweetfb_hz=15 sweetfb_stayon=1 santoni"
+		python3 ../tools/mkpayload.py "$PAYLOAD" out/santoni.adt out/payload-ios.bin --cmdline "$CMDLINE_IOS"
+		RAMDISK_IOS="out/payload-ios.bin"
 	else
 		RAMDISK="$PAYLOAD"
 	fi
@@ -83,6 +89,20 @@ python3 ../tools/mkbootimg.py \
 	--pagesize 2048 \
 	--header_version 0 \
 	--cmdline "$CMDLINE"
+
+# Second image for the real iOS root (no ramdisk payload segment): same shim,
+# kernel and ADT, rd=emmcroot0. Flash with `fastboot boot` like shim-boot.img.
+if [ -n "$RAMDISK_IOS" ]; then
+	python3 ../tools/mkbootimg.py \
+		--kernel out/Image \
+		--ramdisk "$RAMDISK_IOS" \
+		--output out/shim-boot-ios.img \
+		--base 0x80000000 \
+		--pagesize 2048 \
+		--header_version 0 \
+		--cmdline "$CMDLINE"
+	ls -l out/shim-boot-ios.img
+fi
 
 # Host render of the console layout
 $HOST_CC -O2 -Wall -I. -o out/host_test console.c host_test.c && ./out/host_test
