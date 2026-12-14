@@ -5,6 +5,7 @@ on:
     branches: [riva]
     paths:
       - '.github/workflows/rootfs.yml'
+      - 'tools/riva-root-exclude.txt'
   workflow_dispatch:
     inputs:
       image_size:
@@ -67,13 +68,15 @@ jobs:
         run: |
           source /tmp/ipsw/dmgs.env
           mkdir -p /tmp/out /tmp/mnt
+          IMG_SIZE="${{ inputs.image_size || '9600M' }}"
+          echo "Building HFS+ rootfs image size: $IMG_SIZE"
           MKIOSROOT_EXCLUDE="$PWD/tools/riva-root-exclude.txt" \
             bash tools/mkiosroot.sh \
             "/tmp/ipsw/$OS_DMG" \
             "/tmp/ipsw/$SYSOS_DMG" \
             "/tmp/ipsw/$APPOS_DMG" \
             /tmp/out/iosroot-riva.img \
-            "${{ inputs.image_size }}"
+            "$IMG_SIZE"
           # Free the source DMGs immediately to keep plenty of disk space for sparse + zstd
           rm -rf /tmp/ipsw
           df -h
@@ -82,6 +85,7 @@ jobs:
           sudo mount -t hfsplus -o loop,force /tmp/out/iosroot-riva.img /tmp/mnt
           sudo python3 tools/sweet-root-tweaks.py /tmp/mnt
           df -h /tmp/mnt
+          sudo du -xh --max-depth=3 /tmp/mnt | sort -hr | head -30 || true
           sync
           sudo umount /tmp/mnt
           fsck.hfsplus -f -y /tmp/out/iosroot-riva.img | grep -v 'Illegal name' || true
