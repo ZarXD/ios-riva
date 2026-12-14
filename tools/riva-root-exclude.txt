@@ -4,19 +4,66 @@
 # each copied root (OS, SystemOS cryptex, AppOS cryptex).
 # Never exclude dyld shared cache, ICU, core frameworks, SpringBoard, Preferences, or Safari.
 
-# dyld cache symbol files (~600 MB), only for symbolication
+# dyld cache symbol/map files (~700 MB), only for symbolication
 /System/Library/Caches/com.apple.dyld/*.symbols
+/System/Library/Caches/com.apple.dyld/*.map
 # DriverKit runtime + its own dyld cache (~600 MB): no dexts on this kernel
 /System/DriverKit/
+# iPhone X hardware firmware (baseband, SEP, WiFi, BT, NFC, display) - unused on riva
+/usr/standalone/firmware/
+# Preinstalled MobileAsset packs (Siri, VoiceOver, Fonts, AR, Dictionaries: ~1.5-2.5 GB!)
+/System/Library/PreinstalledAssetsV2/
+/System/Library/AssetsV2/
+/System/Library/Assets/
 # Siri / VoiceOver / TTS voices & Assistant assets (~700+ MB)
 /System/Library/VoiceServices/
 /System/Library/TTSPlugins/
 /System/Library/Assistant/
+/System/Library/Speech/
+/System/Library/CoreServices/VoiceOverTouch.app/
+/System/Library/CoreServices/FieldTest.app/
+/System/Library/CoreServices/Diagnostics.app/
 # Multilingual keyboard/autocorrect dictionaries (~1.2-1.5 GB)
 /System/Library/LinguisticData/
-# Preinstalled MobileAsset packs & Health data
-/System/Library/AssetsV2/
 /System/Library/Health/
+# Non-English localization bundles (keep Base.lproj, en*.lproj, English.lproj)
+ar.lproj/
+ca.lproj/
+cs.lproj/
+da.lproj/
+de.lproj/
+el.lproj/
+es.lproj/
+es_419.lproj/
+fi.lproj/
+fr.lproj/
+fr_CA.lproj/
+he.lproj/
+hi.lproj/
+hr.lproj/
+hu.lproj/
+id.lproj/
+it.lproj/
+ja.lproj/
+ko.lproj/
+ms.lproj/
+nl.lproj/
+no.lproj/
+pl.lproj/
+pt.lproj/
+pt_BR.lproj/
+pt_PT.lproj/
+ro.lproj/
+ru.lproj/
+sk.lproj/
+sv.lproj/
+th.lproj/
+tr.lproj/
+uk.lproj/
+vi.lproj/
+zh_CN.lproj/
+zh_HK.lproj/
+zh_TW.lproj/
 # Large CJK fallback fonts (Latin/SFUI/SFPro/Helvetica/Emoji stay intact)
 /System/Library/Fonts/LanguageSupport/
 /System/Library/Fonts/CoreAddition/PingFang*

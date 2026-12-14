@@ -68,7 +68,7 @@ jobs:
         run: |
           source /tmp/ipsw/dmgs.env
           mkdir -p /tmp/out /tmp/mnt
-          IMG_SIZE="${{ inputs.image_size || '9600M' }}"
+          IMG_SIZE="${{ inputs.image_size || '9800M' }}"
           echo "Building HFS+ rootfs image size: $IMG_SIZE"
           MKIOSROOT_EXCLUDE="$PWD/tools/riva-root-exclude.txt" \
             bash tools/mkiosroot.sh \
