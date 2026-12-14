@@ -44,8 +44,8 @@ env:
 
 jobs:
   build:
-    # macos-14 retired and macos-15 arm64 pool congested; use macos-latest + OTHER_IIG_FLAGS=--deployment-target 13.5
-    runs-on: macos-latest
+    # Xcode 16.0 + OTHER_IIG_FLAGS=--deployment-target 13.5 preserves XNU 8796 IORPC ABI (macos-latest is macOS 26 / Xcode 26 which breaks Libsyscall MIG headers)
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -95,7 +95,12 @@ jobs:
           sudo chmod +x /usr/local/bin/xcodes
           sw_vers
           ls -d /Applications/Xcode*.app
-          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          if [ -d /Applications/Xcode_16.0.app ]; then
+            XC=/Applications/Xcode_16.0.app
+          else
+            XC=$(ls -d /Applications/Xcode_16*.app /Applications/Xcode_*.app | sort -V | head -1)
+          fi
+          export DEVELOPER_DIR="$XC/Contents/Developer"
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XC"
           xcodebuild -version
