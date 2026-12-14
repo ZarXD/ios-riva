@@ -32,6 +32,8 @@ env:
   MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   MACHINE_CONFIG: ${{ inputs.machine_config || 'SANTONI' }}
+  # Keep XNU 8796's IORPC wire ABI with Xcode 16's iig on macos-15.
+  OTHER_IIG_FLAGS: --deployment-target 13.5
   # ccache: xnu is ~2000 compiles; a patch usually changes a few of them
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_BASEDIR: ${{ github.workspace }}
@@ -42,12 +44,23 @@ env:
 
 jobs:
   build:
-    # macos-14 still ships Xcode 15.x: its iig matches the xnu-8796 IORPC ABI
-    # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks)
-    runs-on: macos-14
+    # macos-14 retired; macos-15 + Xcode 16.0 + OTHER_IIG_FLAGS=--deployment-target 13.5
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
+      - name: Select Xcode 16.0 (preserve XNU 8796 IORPC ABI)
+        run: |
+          if [ -d /Applications/Xcode_16.0.app ]; then
+            XC=/Applications/Xcode_16.0.app
+          else
+            XC=$(ls -d /Applications/Xcode_16*.app /Applications/Xcode*.app 2>/dev/null | head -1)
+          fi
+          echo "Using $XC"
+          sudo xcode-select -s "$XC"
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          xcodebuild -version
 
       - name: Host tests and patch validation
         run: |
