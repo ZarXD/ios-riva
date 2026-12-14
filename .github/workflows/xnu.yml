@@ -44,8 +44,8 @@ env:
 
 jobs:
   build:
-    # Xcode 16.0 + OTHER_IIG_FLAGS=--deployment-target 13.5 preserves XNU 8796 IORPC ABI (macos-latest is macOS 26 / Xcode 26 which breaks Libsyscall MIG headers)
-    runs-on: macos-15
+    # Xcode 16.0 + OTHER_IIG_FLAGS=--deployment-target 13.5 preserves XNU 8796 IORPC ABI (macos-15 arm64 pool congested; use macos-15-intel)
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
