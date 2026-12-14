@@ -89,7 +89,12 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja ccache
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          for pkg in jq gum bash cmake ninja ccache; do
+            if ! command -v "$pkg" >/dev/null 2>&1; then
+              brew install "$pkg"
+            fi
+          done
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
