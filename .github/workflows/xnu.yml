@@ -44,8 +44,8 @@ env:
 
 jobs:
   build:
-    # macos-14 retired; macos-15 + Xcode 16.0 + OTHER_IIG_FLAGS=--deployment-target 13.5
-    runs-on: macos-15
+    # macos-14 retired and macos-15 arm64 pool congested; use macos-latest + OTHER_IIG_FLAGS=--deployment-target 13.5
+    runs-on: macos-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
