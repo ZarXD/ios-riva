@@ -89,16 +89,33 @@ jobs:
 
       - name: Deps
         run: |
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-          for pkg in jq gum bash cmake ninja ccache; do
-            if ! command -v "$pkg" >/dev/null 2>&1; then
-              brew install "$pkg"
-            fi
-          done
-          # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
+          # Avoid slow/from-source brew installs on macos-15-intel: jq, cmake, ninja, bash are preinstalled.
+          # Stub gum (only used for pretty logs) and xcodes (Xcode is preinstalled); ccache is optional.
+          if ! command -v gum >/dev/null 2>&1; then
+            cat <<'EOF' | sudo tee /usr/local/bin/gum >/dev/null
+          #!/bin/sh
+          if [ "$1" = "spin" ]; then
+            shift
+            while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
+            [ "$1" = "--" ] && shift
+            exec "$@"
+          fi
+          echo "$@"
+          EOF
+            sudo chmod +x /usr/local/bin/gum
+          fi
+          if ! command -v ccache >/dev/null 2>&1; then
+            printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/ccache >/dev/null
+            sudo chmod +x /usr/local/bin/ccache
+            USE_CCACHE=0
+          else
+            USE_CCACHE=1
+          fi
+          # build.sh only checks that xcodes exists (Xcode is preinstalled)
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
           sw_vers
+          which jq bash cmake ninja gum ccache
           ls -d /Applications/Xcode*.app
           if [ -d /Applications/Xcode_16.0.app ]; then
             XC=/Applications/Xcode_16.0.app
@@ -112,7 +129,11 @@ jobs:
           xcrun --find iig
           mkdir -p "$CCACHE_WRAP"
           for t in clang clang++; do
-            printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            if [ "$USE_CCACHE" = "1" ]; then
+              printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            else
+              printf '#!/bin/sh\nexec %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+            fi
             chmod +x "$CCACHE_WRAP/$t"
           done
           cat "$CCACHE_WRAP/clang"
