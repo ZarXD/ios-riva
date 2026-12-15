@@ -52,7 +52,7 @@ diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/santoni_sdhci.c
-@@ -0,0 +1,1981 @@
+@@ -0,0 +1,2813 @@
 +/*
 + * SANTONI internal eMMC 5.1 root device (polled SDHCI MSM v4, SDCC1).
 + *
@@ -99,6 +99,8 @@ new file mode 100644
 +#include <sys/errno.h>
 +#include <sys/proc.h>
 +#include <sys/uio.h>
++#include <mach/vm_param.h>
++#include <libkern/copyio.h>
 +#include <miscfs/devfs/devfs.h>
 +#include <kern/locks.h>
 +#include <kern/clock.h>
@@ -128,6 +130,12 @@ new file mode 100644
 +#define SDHCI_CLOCK_INT_EN      0x0001
 +#define SDHCI_CLOCK_INT_STABLE  0x0002
 +#define SDHCI_CLOCK_CARD_EN     0x0004
++/*
++ * The SDHCI divider field (CLOCK_CONTROL 15:8, plus 7:6 for SDHCI 3.0)
++ * is ignored by this MSM v4 core; the card rate is the GCC
++ * sdcc1_apps_clk_src rate, so the field stays 0 (see
++ * sdhci_gcc_set_apps()).
++ */
 +#define SDHCI_POWER_CONTROL     0x29
 +#define SDHCI_SOFTWARE_RESET    0x2f
 +#define SDHCI_INT_STATUS        0x30
@@ -137,6 +145,7 @@ new file mode 100644
 +#define SDHCI_MAKE_BLKSZ(dma, blksz) (((dma) << 12) | ((blksz) & 0xfff))
 +
 +#define SDHCI_TRNS_BLK_CNT_EN   0x0002
++#define SDHCI_TRNS_AUTO_CMD12   0x0004
 +#define SDHCI_TRNS_READ         0x0010
 +#define SDHCI_TRNS_MULTI        0x0020
 +
@@ -150,9 +159,22 @@ new file mode 100644
 +
 +#define SDHCI_CMD_INHIBIT       0x00000001u
 +#define SDHCI_DATA_INHIBIT      0x00000002u
++/* PRESENT_STATE[20]: DAT0 line level, used for R1b/CMD6 busy polling. */
++#define SDHCI_DATA_0_LVL_MASK   0x00100000u
 +
 +#define SDHCI_CTRL_DMA_MASK     0x18u
++#define SDHCI_CTRL_4BITBUS      0x02u
 +#define SDHCI_CTRL_8BITBUS      0x20u
++#define SDHCI_CTRL_HISPD        0x04u
++#define SDHCI_CTRL_BUS_MASK     (SDHCI_CTRL_4BITBUS | SDHCI_CTRL_8BITBUS)
++/*
++ * HOST_CONTROL2[2:0] is the UHS mode select. sdhci_msm_set_uhs_signaling()
++ * clears it for HS200/HS400/SDR104 when the card clock is <= 100 MHz: modes
++ * >= 3 expect the DLL/tuned receive path and do not select the fixed feedback
++ * clock, so CMD responses cannot be sampled. Preserve VDD_180 (bit 3) while
++ * clearing the mode.
++ */
++#define SDHCI_CTRL_UHS_MASK     0x0007u
 +
 +#define SDHCI_RESET_ALL         0x01
 +#define SDHCI_RESET_CMD         0x02
@@ -199,7 +221,6 @@ new file mode 100644
 +#define SDHCI_TIMEOUT_CONTROL   0x2e
 +#define SDHCI_TIMEOUT_MAX       0x0eu
 +#define SDHCI_HOST_CONTROL2     0x3e
-+#define SDHCI_CTRL_4BITBUS      0x02u
 +#define SDHCI_CTRL_VDD_180      0x0008u
 +#define SDHCI_POWER_ON          0x01u
 +#define SDHCI_POWER_180         0x0au
@@ -224,6 +245,7 @@ new file mode 100644
 +#define CORE_VENDOR_SPEC_POR_VAL 0x00000a9cu
 +#define CORE_VENDOR_SPEC_BOARD_VAL (CORE_VENDOR_SPEC_POR_VAL | \
 +	CORE_IO_PAD_PWR_SWITCH_EN | CORE_IO_PAD_PWR_SWITCH)
++#define CORE_VENDOR_SPEC_HS400_DIV2_VAL (CORE_VENDOR_SPEC_BOARD_VAL | (1u << 8))
 +#define CORE_HC_MCLK_SEL_MASK   (3u << 8)
 +#define CORE_HC_MCLK_SEL_DFLT   (2u << 8)
 +#define CORE_HC_SELECT_IN_EN    0x00040000u     /* BIT(18) */
@@ -246,6 +268,56 @@ new file mode 100644
 +#define CORE_MCI_POWER          0x000
 +#define CORE_MCI_CLK            0x004
 +
++/* ---------------------------------------------------- GCC SDCC1 apps clock */
++/*
++ * sdcc1_apps_clk_src is a Qualcomm RCG in the GCC block (DT gcc@1800000,
++ * reg 0x01800000+0x80000; msm8937.dtsi). Only the 4 KiB page holding this
++ * RCG is mapped: CMD_RCGR 0x01842004 -> 0x004, CFG_RCGR 0x008, M 0x00c,
++ * N 0x010, D 0x014, CBCR 0x018.
++ *
++ * The apps branch (CBCR bit 0, halt bit 31) and the AHB branch at 0x4201c
++ * were left enabled by LK; only the RCG rate is written. Register layout:
++ *   CMD_RCGR: bit0 UPDATE, bit1 ROOT_EN, bits4-7 DIRTY, bit31 ROOT_OFF
++ *   CFG_RCGR: [4:0] SRC_DIV, [10:8] SRC_SEL, [13:12] MODE
++ *   parents:  XO=0 (19.2 MHz), GPLL0=1 (800 MHz), GPLL4=2 (1152 MHz)
++ */
++#define GCC_SDCC1_APPS_PHYS      0x01842000u
++#define GCC_SDCC1_APPS_SIZE      0x1000u
++#define GCC_SDCC1_APPS_CMD_RCGR  0x004u
++#define GCC_SDCC1_APPS_CFG_RCGR  0x008u
++#define GCC_SDCC1_APPS_M         0x00cu
++#define GCC_SDCC1_APPS_N         0x010u
++#define GCC_SDCC1_APPS_D         0x014u
++#define GCC_SDCC1_APPS_CBCR      0x018u
++
++#define GCC_CMD_UPDATE           0x00000001u
++#define GCC_CMD_ROOT_OFF         0x80000000u
++#define GCC_CFG_DIV_MASK         0x0000001fu
++#define GCC_CFG_SEL_MASK         0x00000700u
++#define GCC_CFG_MODE_MASK        0x00003000u
++#define GCC_CBCR_CLK_OFF         0x80000000u
++
++/*
++ * RCG divider programs, exactly as clk_rcg2_set_rate() encodes them. The
++ * M/N/D registers hold inverted values and SRC_DIV is (2*h - 1):
++ *   400 kHz: XO 19.2 MHz, h=12 -> pre_div 23, m=1, n=4, dual edge
++ *            M=1, N=~(4-1)=0xfc, D=~clamp(4,1,6)=0xfb, CFG=0x2017
++ *   25 MHz:  GPLL0 800 MHz, h=16 -> pre_div 31, m=1, n=2, dual edge
++ *            M=1, N=~(2-1)=0xfe, D=~clamp(2,1,2)=0xfd, CFG=0x211f
++ */
++struct santoni_gcc_rate {
++	const char *name;
++	uint32_t m, n, d;
++	uint32_t cfg;           /* SRC_DIV | SRC_SEL << 8 | MODE << 12 */
++};
++
++static const struct santoni_gcc_rate santoni_gcc_rates[] = {
++	{ "400 kHz", 0x01u, 0xfcu, 0xfbu, 0x2017u },
++	{ "25 MHz",  0x01u, 0xfeu, 0xfdu, 0x211fu },
++};
++#define SANTONI_GCC_RATE_400K   0
++#define SANTONI_GCC_RATE_25M    1
++
 +/*
 + * The relative card address the bootloader assigned in CMD3. Qualcomm LK/ABL
 + * use MMC_RCA 2 (bootloader_lk include/mmc.h), but it is probed, never
@@ -253,6 +325,21 @@ new file mode 100644
 + * bits 31:16, unlike CMD8 (SEND_EXT_CSD), whose argument is all stuff bits.
 + */
 +#define SANTONI_CARD_RCA        2u
++
++/* eMMC R1 status word (JESD84-B51): [12:9] state, bit8 ready, bit7 switch. */
++#define SDHCI_R1_STATE_MASK      0x00001e00u
++#define SDHCI_R1_STATE_TRAN      4u
++#define SDHCI_R1_READY_FOR_DATA  0x00000100u
++#define SDHCI_R1_SWITCH_ERROR    0x00000080u
++
++/* CMD6 SWITCH fields (JESD84-B51): write-byte, EXT_CSD index, value, set. */
++#define EXT_CSD_CMD_SET_NORMAL  0u
++#define EXT_CSD_WRITE_BYTE      3u
++#define EXT_CSD_BUS_WIDTH       183u
++#define EXT_CSD_BUS_WIDTH_4     1u
++#define EXT_CSD_BUS_WIDTH_8     2u
++#define EXT_CSD_HS_TIMING       185u
++#define EXT_CSD_TIMING_HS       1u
 +
 +/* --------------------------------------------------------------- transfers */
 +#define SDHCI_BLOCK             512u
@@ -266,23 +353,24 @@ new file mode 100644
 +#define DMA_BOUNCE              0x0000
 +#define CMD_TIMEOUT_NS          (100ull * NSEC_PER_MSEC)
 +#define DATA_TIMEOUT_NS         (2ull * NSEC_PER_SEC)
++#define CMD6_BUSY_TIMEOUT_NS    (1ull * NSEC_PER_SEC)
 +
 +static struct {
 +	vm_offset_t regs;                       /* core base, HC at +0x900 */
-+	vm_offset_t gcc;                        /* GCC SDCC1 RCG at 0x01842000 */
++	vm_offset_t gcc;                        /* GCC sdcc1_apps RCG page */
 +	vm_offset_t dma;                        /* kernel VA of the bounce buffer */
 +	uint64_t dma_pa;
++	uint64_t last_cmd_ns;                   /* duration of the last command */
 +	char part[64];                          /* GPT partition name */
 +	uint64_t first_block, nblocks;          /* root partition, 512-byte sectors */
 +	uint64_t sys_first_block, sys_nblocks;  /* "system" partition, 512-byte sectors */
 +	uint32_t sec_count;                     /* EXT_CSD SEC_COUNT, 512-byte units */
 +	uint32_t rca;                           /* RCA the card answered with */
-+	uint32_t cid[4], csd[4];                /* Standby-state R2 responses */
-+	bool have_cid_csd;
 +	uint32_t secsize;                       /* logical sector size for BSD */
 +	uint8_t saved_ctrl;                     /* HOST_CONTROL at hand-off */
 +	uint16_t saved_hc2;                     /* HOST_CONTROL2 at hand-off */
 +	uint8_t saved_timeout;                  /* TIMEOUT_CONTROL at hand-off */
++	bool enumerated;                        /* card is 25 MHz, 8-bit, HS */
 +	bool log_ok;                            /* SYSTEM log area is safe */
 +	bool writable;                          /* boot-arg emmcrw=1 */
 +	int bmajor, cmajor;
@@ -341,6 +429,23 @@ new file mode 100644
 +	*(volatile uint32_t *)(se.regs + off) = val;
 +}
 +
++/*
++ * GCC registers are mapped read/write, uncached and outside the SDHCI reset
++ * domain. They are not touched until sdhci_gcc_set_apps() validates the
++ * branch/root state.
++ */
++static inline uint32_t
++gcc_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(se.gcc + off);
++}
++
++static inline void
++gcc_wr(uint32_t off, uint32_t val)
++{
++	*(volatile uint32_t *)(se.gcc + off) = val;
++}
++
 +/* PIO is CPU-driven, but the bounce buffer is shared with every later user of
 + * this driver; keep it clean/invalidated like the UFS driver does for DMA. */
 +static void
@@ -366,6 +471,20 @@ new file mode 100644
 +}
 +
 +/*
++ * Record how long the command frame took. Probe step 2 uses it to prove the
++ * GCC RCG write reached the card: CMD0 takes ~0.5 us at the inherited
++ * 384 MHz and ~130 us at 400 kHz, independent of whether the card answers.
++ */
++static void
++sdhci_cmd_stamp(uint64_t start)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++	se.last_cmd_ns = ns;
++}
++
++/*
 + * Issue one command and wait for Command Complete.
 + *
 + * The status register is cleared before the command is written: the
@@ -379,9 +498,10 @@ new file mode 100644
 +sdhci_cmd(uint8_t index, uint32_t arg, uint16_t tr_mode, uint16_t flags,
 +    uint32_t *resp)
 +{
-+	uint64_t deadline;
++	uint64_t deadline, start;
 +	int error;
 +
++	se.last_cmd_ns = 0;
 +	error = sdhci_poll_state(SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT,
 +	    CMD_TIMEOUT_NS);
 +	if (error) {
@@ -394,6 +514,7 @@ new file mode 100644
 +	hc_wr(SDHCI_INT_STATUS, hc_rd(SDHCI_INT_STATUS));
 +	hc_wr(SDHCI_ARGUMENT, arg);
 +	hc_wr16(SDHCI_TRANSFER_MODE, tr_mode);
++	start = mach_absolute_time();
 +	hc_wr16(SDHCI_COMMAND, (uint16_t)SDHCI_MAKE_CMD(index, flags));
 +
 +	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
@@ -402,18 +523,21 @@ new file mode 100644
 +		uint32_t st = hc_rd(SDHCI_INT_STATUS);
 +
 +		if (st & SDHCI_INT_ERR) {
++			sdhci_cmd_stamp(start);
 +			hc_wr(SDHCI_INT_STATUS, st);
 +			printf("SANTONI SDHCI: command %u failed (arg 0x%08x, "
 +			    "INT_STATUS 0x%08x%s%s%s%s, PRESENT_STATE "
-+			    "0x%08x)\n", index, arg, st,
++			    "0x%08x, %llu ns)\n", index, arg, st,
 +			    (st & SDHCI_INT_CMD_TIMEOUT) ? " cmd-timeout" : "",
 +			    (st & SDHCI_INT_CMD_CRC) ? " cmd-crc" : "",
 +			    (st & SDHCI_INT_CMD_END_BIT) ? " cmd-end-bit" : "",
 +			    (st & SDHCI_INT_CMD_INDEX) ? " cmd-index" : "",
-+			    hc_rd(SDHCI_PRESENT_STATE));
++			    hc_rd(SDHCI_PRESENT_STATE),
++			    (unsigned long long)se.last_cmd_ns);
 +			return EIO;
 +		}
 +		if (st & SDHCI_INT_CC) {
++			sdhci_cmd_stamp(start);
 +			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_CC);
 +			if (resp) {
 +				*resp = hc_rd(SDHCI_RESPONSE);
@@ -421,11 +545,13 @@ new file mode 100644
 +			return 0;
 +		}
 +		if (mach_absolute_time() > deadline) {
++			sdhci_cmd_stamp(start);
 +			printf("SANTONI SDHCI: command %u timed out (arg "
 +			    "0x%08x, INT_STATUS 0x%08x, PRESENT_STATE 0x%08x, "
-+			    "CMD_INHIBIT %u)\n", index, arg, st,
++			    "CMD_INHIBIT %u, %llu ns)\n", index, arg, st,
 +			    hc_rd(SDHCI_PRESENT_STATE),
-+			    hc_rd(SDHCI_PRESENT_STATE) & SDHCI_CMD_INHIBIT);
++			    hc_rd(SDHCI_PRESENT_STATE) & SDHCI_CMD_INHIBIT,
++			    (unsigned long long)se.last_cmd_ns);
 +			return ETIMEDOUT;
 +		}
 +		delay(1);
@@ -445,10 +571,6 @@ new file mode 100644
 +
 +		if (st & SDHCI_INT_ERR) {
 +			hc_wr(SDHCI_INT_STATUS, st);
-+			printf("SANTONI SDHCI: data error (INT_STATUS 0x%08x, "
-+			    "HOST_CONTROL 0x%02x, HOST_CONTROL2 0x%04x)\n", st,
-+			    hc_rd8(SDHCI_HOST_CONTROL),
-+			    hc_rd16(SDHCI_HOST_CONTROL2));
 +			return EIO;
 +		}
 +		if (st & bit) {
@@ -474,10 +596,6 @@ new file mode 100644
 +
 +		if (st & SDHCI_INT_ERR) {
 +			hc_wr(SDHCI_INT_STATUS, st);
-+			printf("SANTONI SDHCI: data error (INT_STATUS 0x%08x, "
-+			    "HOST_CONTROL 0x%02x, HOST_CONTROL2 0x%04x)\n", st,
-+			    hc_rd8(SDHCI_HOST_CONTROL),
-+			    hc_rd16(SDHCI_HOST_CONTROL2));
 +			return EIO;
 +		}
 +		if (st & SDHCI_INT_TC) {
@@ -540,8 +658,12 @@ new file mode 100644
 +/*
 + * Polled PIO read of count 512-byte blocks. index is 18 (multi-block) or
 + * 8/17 (single block). Data is assembled from the FIFO port, 128 words per
-+ * block. BLK_CNT_EN makes the card stop itself at the block count, so the
-+ * success path needs no CMD12.
++ * block.
++ *
++ * For single-block reads (count == 1), CMD17 is used without AUTO_CMD12 or
++ * BLK_CNT_EN; the card returns to TRAN automatically after 1 block.
++ * For multi-block reads (count > 1), CMD18 is used with AUTO_CMD12 so the
++ * host controller automatically terminates the streaming data transfer.
 + */
 +static int
 +sdhci_read_pio(uint8_t index, uint32_t arg, uint32_t count, void *buf)
@@ -553,24 +675,21 @@ new file mode 100644
 +	if (count == 0 || count > BOUNCE_SIZE / SDHCI_BLOCK) {
 +		return EINVAL;
 +	}
++
 +	if (index == 18 && count == 1) {
 +		index = 17;
++	} else if (index == 17 && count > 1) {
++		index = 18;
 +	}
-+	if (index == 18) {
-+		error = sdhci_cmd(23, count, 0,
-+		    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX,
-+		    NULL);
-+		if (error) {
-+			sdhci_recover();
-+			return error;
-+		}
-+	}
-+	hc_wr16(SDHCI_BLOCK_SIZE, SDHCI_MAKE_BLKSZ(0, SDHCI_BLOCK));
-+	hc_wr16(SDHCI_BLOCK_COUNT, (uint16_t)(index == 18 ? count : 1));
 +
-+	tr_mode = SDHCI_TRNS_BLK_CNT_EN | SDHCI_TRNS_READ;
++	hc_wr16(SDHCI_BLOCK_SIZE, SDHCI_MAKE_BLKSZ(0, SDHCI_BLOCK));
++	hc_wr16(SDHCI_BLOCK_COUNT, (uint16_t)count);
++
 +	if (index == 18) {
-+		tr_mode |= SDHCI_TRNS_MULTI;
++		tr_mode = SDHCI_TRNS_READ | SDHCI_TRNS_BLK_CNT_EN |
++		    SDHCI_TRNS_MULTI | SDHCI_TRNS_AUTO_CMD12;
++	} else {
++		tr_mode = SDHCI_TRNS_READ;
 +	}
 +	error = sdhci_cmd(index, arg, tr_mode,
 +	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX |
@@ -595,37 +714,35 @@ new file mode 100644
 +		sdhci_recover();
 +		return error;
 +	}
-+	if (index == 18 &&
-+	    (hc_rd(SDHCI_PRESENT_STATE) & (SDHCI_DATA_INHIBIT | 0x00000700u))) {
-+		sdhci_recover();
-+	}
 +	return 0;
 +}
 +
 +/*
-+ * Polled PIO write of count 512-byte blocks (CMD25). CMD23 sets the predefined
-+ * block count on the eMMC card so it stops after count blocks.
++ * Polled PIO write of count 512-byte blocks. For count == 1, CMD24 is used.
++ * For count > 1, CMD25 is used with AUTO_CMD12.
 + */
 +static int
 +sdhci_write_pio(uint32_t lba, uint32_t count, const void *buf)
 +{
 +	const uint32_t *src = (const uint32_t *)buf;
++	uint16_t tr_mode;
++	uint8_t index = (count == 1) ? 24 : 25;
 +	int error;
 +
 +	if (count == 0 || count > BOUNCE_SIZE / SDHCI_BLOCK) {
 +		return EINVAL;
 +	}
-+	error = sdhci_cmd(23, count, 0,
-+	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, NULL);
-+	if (error) {
-+		sdhci_recover();
-+		return error;
-+	}
 +	hc_wr16(SDHCI_BLOCK_SIZE, SDHCI_MAKE_BLKSZ(0, SDHCI_BLOCK));
 +	hc_wr16(SDHCI_BLOCK_COUNT, (uint16_t)count);
 +
-+	error = sdhci_cmd(25, lba,
-+	    SDHCI_TRNS_MULTI | SDHCI_TRNS_BLK_CNT_EN,
++	if (index == 25) {
++		tr_mode = SDHCI_TRNS_MULTI | SDHCI_TRNS_BLK_CNT_EN |
++		    SDHCI_TRNS_AUTO_CMD12;
++	} else {
++		tr_mode = 0;
++	}
++
++	error = sdhci_cmd(index, lba, tr_mode,
 +	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX |
 +	    SDHCI_CMD_DATA, NULL);
 +	if (error) {
@@ -648,21 +765,21 @@ new file mode 100644
 +		sdhci_recover();
 +		return error;
 +	}
-+	if (hc_rd(SDHCI_PRESENT_STATE) & (SDHCI_DATA_INHIBIT | 0x00000700u)) {
-+		sdhci_recover();
-+	}
 +	return 0;
 +}
 +
 +/*
-+ * CMD9 / CMD10: 136-bit R2 response into out[0] = most-significant word.
++ * CMD2 / CMD9 / CMD10: 136-bit R2 response into out[0] = MSB word.
 + *
-+ * Both are addressed commands, so arg carries the RCA in bits 31:16 (Linux
-+ * include/linux/mmc/mmc.h: "ac [31:16] RCA R2"). The MSM v4 core strips the
-+ * 8-bit CRC and right-aligns the remaining 120 bits, so the payload of the
-+ * first word sits in bits 23:0; Linux (sdhci_read_rsp_136()) shifts each word
-+ * left by 8 and folds in the top byte of the next. Without that shift the CID
-+ * decodes as MID 0x00, a blank PNM and a nonsense serial number.
++ * CMD2 is broadcast (arg 0); CMD9/CMD10 are addressed, so arg carries the RCA
++ * in bits 31:16 (Linux include/linux/mmc/mmc.h: "ac [31:16] RCA R2"). R2 has
++ * no opcode byte, so SDHCI_CMD_INDEX must not be set: the controller would
++ * compare a nonexistent index and report SDHCI_INT_CMD_INDEX. CRC is part of
++ * Linux's MMC_RSP_R2. The MSM v4 core strips the 8-bit CRC and right-aligns
++ * the remaining 120 bits, so the payload of the first word sits in bits 23:0;
++ * Linux (sdhci_read_rsp_136()) shifts each word left by 8 and folds in the top
++ * byte of the next. Without that shift the CID decodes as MID 0x00, a blank
++ * PNM and a nonsense serial number.
 + */
 +static int
 +sdhci_read_response128(uint8_t index, uint32_t arg, uint32_t out[4])
@@ -670,6 +787,7 @@ new file mode 100644
 +	int error = sdhci_cmd(index, arg, 0,
 +	    SDHCI_CMD_RESP_LONG | SDHCI_CMD_CRC, NULL);
 +	if (error) {
++		sdhci_recover();
 +		return error;
 +	}
 +	for (int i = 0; i < 4; i++) {
@@ -704,6 +822,59 @@ new file mode 100644
 +	printf("SANTONI SDHCI: core MCI_VERSION 0x%08x GENERICS 0x%08x\n",
 +	    mci_version, generics);
 +	return 0;
++}
++
++/*
++ * Probe step 0: read-only snapshot. This runs before the driver writes any
++ * register. The legacy MCI window, vendor window and GCC RCG are readable
++ * while LK's HC_MODE is still 0; the standard +0x900 command/clock registers
++ * are not decoded until sdhci_enter_hc_mode(), so they are dumped separately
++ * after the switch and before RESET_ALL.
++ *
++ * Commands cannot be sent here: the card clock gate is still LK's
++ * (CLOCK_CONTROL 0x0003, CARD_EN off), the inherited card rate is 384 MHz and
++ * HOST_CONTROL2 still says UHS=3 with a powered-down DLL. Opening the gate in
++ * that state would only reproduce the b6a8788 timeout at an illegal rate. The
++ * functional CMD13/CMD5 test therefore belongs to step 2, after the GCC clock
++ * and the host receive path are made safe.
++ */
++static void
++sdhci_snapshot_untouched(void)
++{
++	uint32_t vendor = hc_rd(CORE_VENDOR_SPEC);
++	uint32_t dll = hc_rd(CORE_DLL_CONFIG);
++	uint32_t status = hc_rd(CORE_DLL_STATUS);
++
++	printf("SANTONI SDHCI: probe step 0: HC_MODE 0x%08x, "
++	    "MCI_POWER 0x%08x, MCI_CLK 0x%08x, VENDOR_SPEC 0x%08x "
++	    "(MCLK sel %u, SELECT_IN 0x%x), DLL_CONFIG 0x%08x "
++	    "DLL_STATUS 0x%08x\n", core_rd(CORE_HC_MODE),
++	    core_rd(CORE_MCI_POWER), core_rd(CORE_MCI_CLK), vendor,
++	    (vendor & CORE_HC_MCLK_SEL_MASK) >> 8,
++	    (vendor & CORE_HC_SELECT_IN_MASK) >> 19, dll, status);
++	printf("SANTONI SDHCI: probe step 0: GCC sdcc1_apps CMD 0x%08x "
++	    "CFG 0x%08x M 0x%02x N 0x%02x D 0x%02x CBCR 0x%08x\n",
++	    gcc_rd(GCC_SDCC1_APPS_CMD_RCGR),
++	    gcc_rd(GCC_SDCC1_APPS_CFG_RCGR),
++	    gcc_rd(GCC_SDCC1_APPS_M) & 0xffu,
++	    gcc_rd(GCC_SDCC1_APPS_N) & 0xffu,
++	    gcc_rd(GCC_SDCC1_APPS_D) & 0xffu,
++	    gcc_rd(GCC_SDCC1_APPS_CBCR));
++}
++
++/* The standard window is only valid after HC mode; this is still pre-reset. */
++static void
++sdhci_snapshot_standard(const char *tag)
++{
++	printf("SANTONI SDHCI: probe step 0 %s: POWER_CONTROL 0x%02x, "
++	    "CLOCK_CONTROL 0x%04x, HOST_CONTROL 0x%02x, HOST_CONTROL2 0x%04x, "
++	    "TIMEOUT_CONTROL 0x%02x, PRESENT_STATE 0x%08x, INT_STATUS 0x%08x, "
++	    "SOFTWARE_RESET 0x%02x, HOST_VERSION 0x%04x\n", tag,
++	    hc_rd8(SDHCI_POWER_CONTROL), hc_rd16(SDHCI_CLOCK_CONTROL),
++	    hc_rd8(SDHCI_HOST_CONTROL), hc_rd16(SDHCI_HOST_CONTROL2),
++	    hc_rd8(SDHCI_TIMEOUT_CONTROL), hc_rd(SDHCI_PRESENT_STATE),
++	    hc_rd(SDHCI_INT_STATUS), hc_rd8(SDHCI_SOFTWARE_RESET),
++	    hc_rd16(SDHCI_HOST_VERSION));
 +}
 +
 +/*
@@ -813,7 +984,7 @@ new file mode 100644
 +	bool dll_live = (dll & CORE_DLL_EN) && !(dll & CORE_DLL_OFF) &&
 +	    (status & CORE_DLL_LOCK);
 +	uint32_t want = dll_live ? (dll | CORE_CK_OUT_EN) :
-+	    (dll & ~CORE_CK_OUT_EN);
++	    ((dll | CORE_DLL_RST | CORE_DLL_PDN) & ~CORE_CK_OUT_EN);
 +
 +	printf("SANTONI SDHCI: CORE_DLL_CONFIG 0x%08x CORE_DLL_STATUS 0x%08x "
 +	    "(DLL_EN %u, PDN %u, RST %u, LOCK %u, CK_OUT_EN %u)\n", dll, status,
@@ -826,6 +997,44 @@ new file mode 100644
 +		    "0x%08x)\n", dll_live ? "selected from the locked DLL" :
 +		    "bypasses the powered-down DLL", hc_rd(CORE_DLL_CONFIG));
 +	}
++}
++
++/*
++ * Put the host receive path into the mode sdhci-msm uses below 100 MHz:
++ * HOST_CONTROL2 UHS=0 (fixed feedback clock, no DLL), one data bit, and the
++ * DLL reset/powered down with CK_OUT_EN off. The card clock must already be
++ * gated; callers close CLOCK_CONTROL first.
++ *
++ * This is the b6a8788 fix. That boot proved the GCC RCG reached 400 kHz
++ * (CMD0 took 146.5 us) but CMD1 still timed out: LK had left UHS=3 (SDR104),
++ * so the controller expected the DLL receive path instead of the feedback
++ * clock and never sampled the card's response. VDD_180 is preserved because
++ * this board's I/O supply is fixed at 1.8 V; clearing it would request a 3.3 V
++ * switch that does not exist.
++ */
++static void
++sdhci_set_legacy_host(const char *why)
++{
++	uint16_t hc2 = hc_rd16(SDHCI_HOST_CONTROL2);
++	uint8_t ctrl = hc_rd8(SDHCI_HOST_CONTROL);
++	uint32_t dll = hc_rd(CORE_DLL_CONFIG);
++	uint16_t new_hc2 = (uint16_t)(hc2 & ~SDHCI_CTRL_UHS_MASK);
++	uint8_t new_ctrl = (uint8_t)(ctrl & ~(SDHCI_CTRL_DMA_MASK |
++	    SDHCI_CTRL_HISPD | SDHCI_CTRL_BUS_MASK));
++	uint32_t new_dll = (dll | CORE_DLL_RST | CORE_DLL_PDN) &
++	    ~CORE_CK_OUT_EN;
++
++	printf("SANTONI SDHCI: %s: HOST_CONTROL 0x%02x -> 0x%02x, "
++	    "HOST_CONTROL2 0x%04x -> 0x%04x (UHS 0, 1-bit), DLL_CONFIG "
++	    "0x%08x -> 0x%08x (RST|PDN, CK_OUT_EN off)\n", why, ctrl,
++	    new_ctrl, hc2, new_hc2, dll, new_dll);
++	hc_wr16(SDHCI_HOST_CONTROL2, new_hc2);
++	hc_wr8(SDHCI_HOST_CONTROL, new_ctrl);
++	hc_wr(CORE_DLL_CONFIG, new_dll);
++	/* Flush the posted writes before the card clock is re-enabled. */
++	(void)hc_rd16(SDHCI_HOST_CONTROL2);
++	(void)hc_rd8(SDHCI_HOST_CONTROL);
++	(void)hc_rd(CORE_DLL_CONFIG);
 +}
 +
 +/*
@@ -921,11 +1130,12 @@ new file mode 100644
 +}
 +
 +/*
-+ * MSM SDCC v4 has no usable internal divider: sdhci-msm's
-+ * __sdhci_msm_set_clock() writes 0 to CLOCK_CONTROL, reads it back and calls
-+ * sdhci_enable_clk() with the divider field untouched; the card rate is the
-+ * GCC sdcc1_apps_clk rate programmed by msm_set_clock_rate_for_bus_mode()
-+ * through dev_pm_opp_set_rate().
++ * The MSM SDCC v4 core ignores the SDHCI internal divider. The field-500
++ * boot log timed out CMD1 exactly like divider 0, and probe step 2 now
++ * timestamps CMD0 to measure the real rate. The card clock rate is the GCC
++ * sdcc1_apps_clk rate (sdhci-msm programs it through
++ * msm_set_clock_rate_for_bus_mode()/dev_pm_opp_set_rate()), so the SDHCI
++ * divider field stays 0 and sdhci_gcc_set_apps() programs the RCG.
 + *
 + * LK left CLOCK_CONTROL 0x0003: INT_EN | INT_STABLE, divider 0. That is also
 + * the only divider Linux ever writes on this IP, so 0 is preserved.
@@ -968,19 +1178,150 @@ new file mode 100644
 +	return 0;
 +}
 +
++/*
++ * Program sdcc1_apps_clk_src. This mirrors clk_rcg2_set_rate() on the table
++ * entry in santoni_gcc_rates: stage M/N/D, write CFG, set CMD_UPDATE and wait
++ * for the hardware to clear it.
++ *
++ * Ordering and safety:
++ *  - the HC card clock gate is closed first, so the transition cannot reach
++ *    the card mid-frame;
++ *  - the GCC branch (CBCR bit 0, halt bit 31) and the AHB branch at 0x4201c
++ *    are never written; LK left them running and only the RCG rate changes;
++ *  - CFG is read-modify-written so bit 20 (HW clk control) and anything else
++ *    LK set is preserved;
++ *  - the RCG is not touched when its root is parked or the apps branch is
++ *    halted;
++ *  - the card clock is re-enabled at divider 0 afterwards.
++ */
++static int
++sdhci_gcc_set_apps(const struct santoni_gcc_rate *r)
++{
++	uint32_t cmd, cfg, cbcr;
++	uint64_t deadline;
++
++	if (se.gcc == 0) {
++		return ENXIO;
++	}
++
++	hc_wr16(SDHCI_CLOCK_CONTROL, 0);
++	delay(1);
++
++	cmd = gcc_rd(GCC_SDCC1_APPS_CMD_RCGR);
++	cfg = gcc_rd(GCC_SDCC1_APPS_CFG_RCGR);
++	cbcr = gcc_rd(GCC_SDCC1_APPS_CBCR);
++	printf("SANTONI SDHCI: GCC sdcc1_apps before: CMD 0x%08x CFG 0x%08x "
++	    "M 0x%02x N 0x%02x D 0x%02x CBCR 0x%08x\n", cmd, cfg,
++	    gcc_rd(GCC_SDCC1_APPS_M) & 0xffu, gcc_rd(GCC_SDCC1_APPS_N) & 0xffu,
++	    gcc_rd(GCC_SDCC1_APPS_D) & 0xffu, cbcr);
++
++	if ((cmd & GCC_CMD_ROOT_OFF) || (cbcr & GCC_CBCR_CLK_OFF)) {
++		printf("SANTONI SDHCI: GCC sdcc1_apps not running "
++		    "(CMD 0x%08x CBCR 0x%08x), not touching it\n", cmd, cbcr);
++		return ENXIO;
++	}
++
++	gcc_wr(GCC_SDCC1_APPS_M, r->m);
++	gcc_wr(GCC_SDCC1_APPS_N, r->n);
++	gcc_wr(GCC_SDCC1_APPS_D, r->d);
++
++	cfg &= ~(GCC_CFG_DIV_MASK | GCC_CFG_SEL_MASK | GCC_CFG_MODE_MASK);
++	cfg |= r->cfg;
++	gcc_wr(GCC_SDCC1_APPS_CFG_RCGR, cfg);
++	(void)gcc_rd(GCC_SDCC1_APPS_CFG_RCGR);  /* posted before UPDATE */
++
++	gcc_wr(GCC_SDCC1_APPS_CMD_RCGR, cmd | GCC_CMD_UPDATE);
++	nanoseconds_to_absolutetime(500ull * NSEC_PER_USEC, &deadline);
++	deadline += mach_absolute_time();
++	while (gcc_rd(GCC_SDCC1_APPS_CMD_RCGR) & GCC_CMD_UPDATE) {
++		if (mach_absolute_time() > deadline) {
++			printf("SANTONI SDHCI: GCC sdcc1_apps update stuck "
++			    "(CMD 0x%08x)\n",
++			    gcc_rd(GCC_SDCC1_APPS_CMD_RCGR));
++			return ETIMEDOUT;
++		}
++		delay(1);
++	}
++
++	printf("SANTONI SDHCI: GCC sdcc1_apps now: CMD 0x%08x CFG 0x%08x "
++	    "M 0x%02x N 0x%02x D 0x%02x (%s)\n",
++	    gcc_rd(GCC_SDCC1_APPS_CMD_RCGR),
++	    gcc_rd(GCC_SDCC1_APPS_CFG_RCGR),
++	    gcc_rd(GCC_SDCC1_APPS_M) & 0xffu,
++	    gcc_rd(GCC_SDCC1_APPS_N) & 0xffu,
++	    gcc_rd(GCC_SDCC1_APPS_D) & 0xffu, r->name);
++
++	return sdhci_enable_card_clock();
++}
++
++static int sdhci_send_status(uint32_t rca, uint32_t *r1);
++static int sdhci_sleep_awake(uint32_t rca, uint32_t *r1);
++static int sdhci_enumerate_card(void);
++
++/*
++ * CMD1 SEND_OP_COND. OCR bit31 is the card's power-up status: 1 means ready
++ * (Linux calls the same bit MMC_CARD_BUSY, which reads backwards). Poll only
++ * while the card answers with bit31 clear. A command timeout is not "busy":
++ * no response was sampled, so repeating the same frame cannot help and would
++ * hide the first failure behind 100 identical lines.
++ */
++static int
++sdhci_cmd1_poll(uint32_t *ocr)
++{
++	uint32_t arg = 0x40FF8080u;
++	uint64_t deadline;
++	int error;
++
++	nanoseconds_to_absolutetime(1ull * NSEC_PER_SEC, &deadline);
++	deadline += mach_absolute_time();
++
++	for (int attempt = 0; attempt < 100; attempt++) {
++		*ocr = 0;
++		error = sdhci_cmd(1, arg, 0, SDHCI_CMD_RESP_SHORT, ocr);
++		if (error) {
++			printf("SANTONI SDHCI: probe step 2: CMD1 attempt %d "
++			    "got no usable response (%d), OCR 0x%08x, "
++			    "%llu ns; stop\n", attempt + 1, error, *ocr,
++			    (unsigned long long)se.last_cmd_ns);
++			sdhci_recover();
++			return error;
++		}
++		printf("SANTONI SDHCI: probe step 2: CMD1 attempt %d OCR "
++		    "0x%08x (%llu ns)\n", attempt + 1, *ocr,
++		    (unsigned long long)se.last_cmd_ns);
++		if (*ocr & 0x80000000u) {
++			printf("SANTONI SDHCI: probe step 2: CMD1 ready: OCR "
++			    "bit31 set (card power-up complete)\n");
++			return 0;
++		}
++		/* Linux mmc_send_op_cond(): echo the card's OCR and set the
++		 * sector-mode request bit for the next attempt. */
++		arg = *ocr | 0x40000000u;
++		if (mach_absolute_time() > deadline) {
++			break;
++		}
++		delay(10000);   /* 10 ms between polls, 1 s total */
++	}
++	printf("SANTONI SDHCI: probe step 2: CMD1 still busy after 1 s\n");
++	return ETIMEDOUT;
++}
++
 +static int
 +sdhci_take_over(void)
 +{
 +	uint16_t handoff_hc2;
 +	uint8_t handoff_ctrl, handoff_timeout;
-+	uint32_t mci_clk, mci_power, vendor;
++	uint32_t mci_clk, mci_power, vendor, probe_r1 = 0, probe_ocr = 0;
 +	uint64_t deadline;
-+	int error;
++	int error, err0, err_cmd1;
 +
 +	error = sdhci_core_check();
 +	if (error) {
 +		return error;
 +	}
++
++	/* Probe step 0: the only true pre-write snapshot. */
++	sdhci_snapshot_untouched();
 +
 +	/* Disable power IRQ generation on GIC while polled */
 +	core_wr(CORE_PWRCTL_MASK, 0);
@@ -1011,15 +1352,15 @@ new file mode 100644
 +		return error;
 +	}
 +
++	/* Step 0b: standard window is decoded now, but RESET_ALL is not run. */
++	sdhci_snapshot_standard("(post-HC-mode, pre-reset)");
++
 +	/* Drain any stale PWRCTL request firmware or reset left behind */
 +	(void)sdhci_pwrctl_ack("stale", false);
 +
 +	/* Save pre-reset host control, host control 2, timeout control */
 +	handoff_ctrl = hc_rd8(SDHCI_HOST_CONTROL);
 +	handoff_hc2 = hc_rd16(SDHCI_HOST_CONTROL2);
-+	if (!(hc_rd(CORE_DLL_CONFIG) & CORE_DLL_EN)) {
-+		handoff_hc2 &= ~0x0007u;
-+	}
 +	handoff_timeout = hc_rd8(SDHCI_TIMEOUT_CONTROL);
 +	if (handoff_timeout == 0) {
 +		handoff_timeout = SDHCI_TIMEOUT_MAX;
@@ -1090,19 +1431,142 @@ new file mode 100644
 +	    mci_power, hc_rd8(SDHCI_POWER_CONTROL),
 +	    hc_rd16(SDHCI_CLOCK_CONTROL), hc_rd8(SDHCI_HOST_CONTROL),
 +	    hc_rd16(SDHCI_HOST_CONTROL2), hc_rd8(SDHCI_TIMEOUT_CONTROL));
++
++	/*
++	 * Probe step 2: close the card clock, force the host back to the
++	 * low-speed receive path, then program sdcc1_apps_clk_src to 400 kHz.
++	 * The order matters: UHS=3 with the DLL powered down is why b6a8788
++	 * completed CMD0 (no response) but never sampled CMD1's response.
++	 */
++	printf("SANTONI SDHCI: probe step 2: gate card clock, UHS=0/1-bit, "
++	    "GCC 400 kHz\n");
++	hc_wr16(SDHCI_CLOCK_CONTROL, 0);
++	hc_wr(CORE_VENDOR_SPEC, CORE_VENDOR_SPEC_BOARD_VAL);
++	sdhci_set_legacy_host("probe step 2 (400 kHz)");
++
++	error = sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_400K]);
++	if (error) {
++		printf("SANTONI SDHCI: probe step 2: GCC 400 kHz failed (%d)\n",
++		    error);
++		return error;
++	}
++	printf("SANTONI SDHCI: probe step 2: CLOCK_CONTROL 0x%04x "
++	    "HOST_CONTROL 0x%02x HOST_CONTROL2 0x%04x DLL_CONFIG 0x%08x "
++	    "(SDHCI divider ignored; UHS 0; 1-bit; DLL off)\n",
++	    hc_rd16(SDHCI_CLOCK_CONTROL), hc_rd8(SDHCI_HOST_CONTROL),
++	    hc_rd16(SDHCI_HOST_CONTROL2), hc_rd(CORE_DLL_CONFIG));
++
++	/*
++	 * At 400 kHz, 1 ms is 400 clocks: far more than the 74 clocks the
++	 * eMMC needs after power-up/reset before CMD1.
++	 */
++	delay(1000);
++
++	/*
++	 * First prove the inherited hand-off without resetting anything. If
++	 * CMD13 answers, the feedback-clock fix is already validated; the
++	 * card is in Transfer. CMD5 awake is still sent because LK may have
++	 * deselected or slept it first.
++	 */
++	error = sdhci_send_status(SANTONI_CARD_RCA, &probe_r1);
++	if (!error) {
++		printf("SANTONI SDHCI: probe step 2: CMD13 RCA 2 answered "
++		    "before reset: R1 0x%08x (state %u)\n", probe_r1,
++		    (probe_r1 >> 9) & 0xf);
++	} else {
++		printf("SANTONI SDHCI: probe step 2: CMD13 RCA 2 failed "
++		    "before reset (%d)\n", error);
++	}
++
++	error = sdhci_sleep_awake(SANTONI_CARD_RCA, &probe_r1);
++	if (!error) {
++		printf("SANTONI SDHCI: probe step 2: CMD5 awake RCA 2 "
++		    "answered: R1 0x%08x\n", probe_r1);
++	} else {
++		(void)sdhci_reset_paths();
++		error = sdhci_sleep_awake(1, &probe_r1);
++		if (!error) {
++			printf("SANTONI SDHCI: probe step 2: CMD5 awake RCA 1 "
++			    "answered: R1 0x%08x\n", probe_r1);
++		} else {
++			printf("SANTONI SDHCI: probe step 2: CMD5 awake got "
++			    "no answer on RCA 2 or 1\n");
++			(void)sdhci_reset_paths();
++		}
++	}
++
++	/*
++	 * Reset the card to Idle and identify. CMD0 needs no response, so its
++	 * 146.5 us duration is the clock proof; CMD1 is the first command that
++	 * needs the receive path to work.
++	 */
++	err0 = sdhci_cmd(0, 0, 0, 0, NULL);
++	printf("SANTONI SDHCI: probe step 2: CMD0 -> error %d, %llu ns\n",
++	    err0, (unsigned long long)se.last_cmd_ns);
++	if (err0) {
++		sdhci_recover();
++	}
++
++	err_cmd1 = sdhci_cmd1_poll(&probe_ocr);
++	if (err_cmd1) {
++		/*
++		 * JEDEC GO_PRE_IDLE_STATE. Linux's mmc_go_idle() uses arg 0
++		 * for a sleeping eMMC, so this is only a fallback, never the
++		 * primary reset; if CMD1 still fails the next suspect is the
++		 * host receive path, not another reset.
++		 */
++		printf("SANTONI SDHCI: probe step 2: CMD1 failed (%d), one "
++		    "GO_PRE_IDLE retry (CMD0 0xf0f0f0f0)\n", err_cmd1);
++		err0 = sdhci_cmd(0, 0xf0f0f0f0u, 0, 0, NULL);
++		printf("SANTONI SDHCI: probe step 2: CMD0 pre-idle -> "
++		    "error %d, %llu ns\n", err0,
++		    (unsigned long long)se.last_cmd_ns);
++		if (err0) {
++			sdhci_recover();
++		}
++		err_cmd1 = sdhci_cmd1_poll(&probe_ocr);
++	}
++	printf("SANTONI SDHCI: probe step 2: CMD1 final -> error %d, "
++	    "OCR 0x%08x\n", err_cmd1, probe_ocr);
++
++	if (err_cmd1 == 0) {
++		error = sdhci_enumerate_card();
++		if (error) {
++			printf("SANTONI SDHCI: enumeration failed (%d); "
++			    "leaving the card alone\n", error);
++			return error;
++		}
++	}
 +	return 0;
 +}
 +
 +static int
 +sdhci_restore_controller(void)
 +{
++	/*
++	 * After enumeration the card may be in 8-bit high-speed mode. Dropping
++	 * the host to the 400 kHz 1-bit path would make CMD13 work but corrupt
++	 * every data read, because the card would still drive eight data bits.
++	 * Fail closed instead; this legacy restore is only for the pre-CMD1
++	 * hand-off ladder.
++	 */
++	if (se.enumerated) {
++		printf("SANTONI SDHCI: rung 3: refusing the legacy 1-bit "
++		    "restore after enumeration\n");
++		return ENXIO;
++	}
 +	hc_wr(CORE_VENDOR_SPEC, CORE_VENDOR_SPEC_BOARD_VAL);
 +	sdhci_select_hc_clock();
-+	hc_wr8(SDHCI_HOST_CONTROL,
-+	    (uint8_t)(se.saved_ctrl & ~SDHCI_CTRL_DMA_MASK));
++	hc_wr8(SDHCI_HOST_CONTROL, se.saved_ctrl);
 +	hc_wr16(SDHCI_HOST_CONTROL2, se.saved_hc2);
 +	hc_wr8(SDHCI_TIMEOUT_CONTROL,
 +	    se.saved_timeout ? se.saved_timeout : SDHCI_TIMEOUT_MAX);
++	/*
++	 * A RESET_ALL wiped HOST_CONTROL2 back to 0, and the saved hand-off
++	 * value is UHS=3 (SDR104) with an 8-bit bus. Do not put the receive
++	 * path back into that state: rebuild the 400 kHz legacy mode instead.
++	 */
++	sdhci_set_legacy_host("rung 3 controller restore");
 +	if (sdhci_set_bus_power() != 0) {
 +		printf("SANTONI SDHCI: rung 3: bus power not restored\n");
 +		return ENXIO;
@@ -1110,8 +1574,8 @@ new file mode 100644
 +	hc_wr(SDHCI_INT_ENABLE, 0xffffffffu);
 +	hc_wr(SDHCI_SIGNAL_ENABLE, 0);
 +	hc_wr(SDHCI_INT_STATUS, hc_rd(SDHCI_INT_STATUS));
-+	if (sdhci_enable_card_clock() != 0) {
-+		printf("SANTONI SDHCI: rung 3: card clock not restored\n");
++	if (sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_400K]) != 0) {
++		printf("SANTONI SDHCI: rung 3: 400 kHz clock not restored\n");
 +		return ENXIO;
 +	}
 +	sdhci_clock_output();
@@ -1159,6 +1623,243 @@ new file mode 100644
 +}
 +
 +/*
++ * CMD6 is R1b: the card holds DAT0 low while it programs EXT_CSD. The SDHCI
++ * core does not wait for that busy phase itself, and sending CMD13 into it
++ * would time out and leave CMD_INHIBIT set. Poll PRESENT_STATE until the
++ * command/data inhibitors are clear and DAT0 is high, then confirm TRAN with
++ * one CMD13. The 1 ms pre-delay lets the card actually enter the busy phase;
++ * eMMC CMD6 busy can otherwise be missed by an immediate read.
++ */
++static int
++sdhci_wait_card_ready(uint32_t rca, const char *what)
++{
++	uint32_t st, r1 = 0;
++	uint64_t deadline;
++	int error;
++
++	nanoseconds_to_absolutetime(CMD6_BUSY_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++
++	delay(1000);
++	for (;;) {
++		st = hc_rd(SDHCI_PRESENT_STATE);
++		if (!(st & (SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT)) &&
++		    (st & SDHCI_DATA_0_LVL_MASK)) {
++			break;
++		}
++		if (mach_absolute_time() > deadline) {
++			printf("SANTONI SDHCI: enumeration: %s: DAT0 did not "
++			    "release within 1 s (PRESENT_STATE 0x%08x)\n",
++			    what, st);
++			return ETIMEDOUT;
++		}
++		delay(1000);
++	}
++
++	error = sdhci_cmd(13, rca << 16, 0,
++	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, &r1);
++	if (error) {
++		printf("SANTONI SDHCI: enumeration: %s: CMD13 confirmation "
++		    "failed (%d)\n", what, error);
++		return error;
++	}
++	if ((r1 & SDHCI_R1_STATE_MASK) != (SDHCI_R1_STATE_TRAN << 9) ||
++	    !(r1 & SDHCI_R1_READY_FOR_DATA)) {
++		printf("SANTONI SDHCI: enumeration: %s: card not ready "
++		    "(R1 0x%08x, state %u)\n", what, r1,
++		    (r1 & SDHCI_R1_STATE_MASK) >> 9);
++		return EIO;
++	}
++	printf("SANTONI SDHCI: enumeration: %s: card ready "
++	    "(R1 0x%08x, TRAN)\n", what, r1);
++	return 0;
++}
++
++/*
++ * CMD6 SWITCH write-byte. The host bus/timing change is applied immediately
++ * after the response, before the busy phase ends: the card has already been
++ * told the new mode, and the next CMD13/data phase must use it. ctrl_clear is
++ * used for the mutually exclusive 4/8-bit field; ctrl_set is 8BITBUS or HISPD.
++ */
++static int
++sdhci_switch_ext_csd(uint8_t index, uint8_t value, uint8_t ctrl_set,
++    uint8_t ctrl_clear, const char *what)
++{
++	uint32_t arg = (EXT_CSD_WRITE_BYTE << 24) |
++	    ((uint32_t)index << 16) | ((uint32_t)value << 8) |
++	    EXT_CSD_CMD_SET_NORMAL;
++	uint32_t r1 = 0;
++	uint8_t ctrl;
++	int error;
++
++	printf("SANTONI SDHCI: enumeration: CMD6 %s (arg 0x%08x)\n",
++	    what, arg);
++	error = sdhci_cmd(6, arg, 0,
++	    SDHCI_CMD_RESP_SHORT_BUSY | SDHCI_CMD_CRC | SDHCI_CMD_INDEX,
++	    &r1);
++	if (error) {
++		printf("SANTONI SDHCI: enumeration: CMD6 %s failed (%d)\n",
++		    what, error);
++		return error;
++	}
++	printf("SANTONI SDHCI: enumeration: CMD6 %s -> R1 0x%08x\n",
++	    what, r1);
++	if (r1 & SDHCI_R1_SWITCH_ERROR) {
++		/*
++		 * The card rejected the EXT_CSD byte. Do not touch
++		 * HOST_CONTROL: the card is still in its old bus/timing mode.
++		 */
++		printf("SANTONI SDHCI: enumeration: CMD6 %s reported "
++		    "SWITCH_ERROR, host left unchanged\n", what);
++		return EIO;
++	}
++
++	ctrl = hc_rd8(SDHCI_HOST_CONTROL);
++	ctrl = (uint8_t)((ctrl & ~ctrl_clear) | ctrl_set);
++	hc_wr8(SDHCI_HOST_CONTROL, ctrl);
++	ctrl = hc_rd8(SDHCI_HOST_CONTROL);
++	printf("SANTONI SDHCI: enumeration: HOST_CONTROL 0x%02x after "
++	    "%s\n", ctrl, what);
++	if ((ctrl & ctrl_set) != ctrl_set) {
++		printf("SANTONI SDHCI: enumeration: HOST_CONTROL did not "
++		    "latch %s (0x%02x)\n", what, ctrl);
++		return ENXIO;
++	}
++
++	return sdhci_wait_card_ready(se.rca, what);
++}
++
++/*
++ * READY -> IDENT -> STBY -> TRAN and the 25 MHz / 8-bit / high-speed switch.
++ *
++ * CMD1 leaves the card in READY with no RCA: CMD3 assigns RCA 2, CMD9/CMD10
++ * are addressed R2 reads, CMD7 selects it, and CMD8 reads EXT_CSD while the
++ * card and host are still 1-bit at 400 kHz. Only after the 512-byte EXT_CSD
++ * read succeeds do we move to 25 MHz and use CMD6 to change the card's bus
++ * width and timing; the host follows immediately after each CMD6 response.
++ * These are configuration writes to EXT_CSD, not user-data writes.
++ */
++static int
++sdhci_enumerate_card(void)
++{
++	uint32_t cid[4] = { 0 }, csd[4] = { 0 };
++	uint32_t sec_count = 0, r1 = 0;
++	char pnm[7];
++	int error;
++
++	printf("SANTONI SDHCI: enumeration: CMD2 ALL_SEND_CID (R2)\n");
++	error = sdhci_read_response128(2, 0, cid);
++	if (error) {
++		printf("SANTONI SDHCI: enumeration: CMD2 failed (%d)\n", error);
++		return error;
++	}
++	printf("SANTONI SDHCI: enumeration: CID 0x%08x 0x%08x 0x%08x "
++	    "0x%08x\n", cid[0], cid[1], cid[2], cid[3]);
++
++	printf("SANTONI SDHCI: enumeration: CMD3 SET_RELATIVE_ADDR RCA %u\n",
++	    SANTONI_CARD_RCA);
++	error = sdhci_cmd(3, SANTONI_CARD_RCA << 16, 0,
++	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, &r1);
++	if (error) {
++		printf("SANTONI SDHCI: enumeration: CMD3 failed (%d)\n", error);
++		return error;
++	}
++	se.rca = SANTONI_CARD_RCA;
++	printf("SANTONI SDHCI: enumeration: CMD3 -> R1 0x%08x (state %u)\n",
++	    r1, (r1 & SDHCI_R1_STATE_MASK) >> 9);
++
++	printf("SANTONI SDHCI: enumeration: CMD9 SEND_CSD RCA %u (R2)\n",
++	    se.rca);
++	error = sdhci_read_response128(9, se.rca << 16, csd);
++	if (error) {
++		printf("SANTONI SDHCI: enumeration: CMD9 failed (%d)\n", error);
++		return error;
++	}
++	printf("SANTONI SDHCI: enumeration: CSD 0x%08x 0x%08x 0x%08x "
++	    "0x%08x\n", csd[0], csd[1], csd[2], csd[3]);
++
++	pnm[0] = (char)(cid[0] & 0xff);
++	pnm[1] = (char)(cid[1] >> 24);
++	pnm[2] = (char)(cid[1] >> 16);
++	pnm[3] = (char)(cid[1] >> 8);
++	pnm[4] = (char)cid[1];
++	pnm[5] = (char)(cid[2] >> 24);
++	pnm[6] = 0;
++	for (int i = 0; i < 6; i++) {
++		if (pnm[i] < 0x20 || pnm[i] > 0x7e) {
++			pnm[i] = '.';
++		}
++	}
++	printf("SANTONI SDHCI: eMMC MID 0x%02x CBX 0x%02x OID 0x%02x "
++	    "PNM \"%s\" rev %u.%u S/N 0x%08x MDT 0x%02x CSD 0x%08x\n",
++	    (cid[0] >> 24) & 0xff, (cid[0] >> 16) & 0xff,
++	    (cid[0] >> 8) & 0xff, pnm, (cid[2] >> 20) & 0xf,
++	    (cid[2] >> 16) & 0xf,
++	    ((cid[2] & 0xffffu) << 16) | (cid[3] >> 16),
++	    (cid[3] >> 8) & 0xff, csd[0]);
++
++	printf("SANTONI SDHCI: enumeration: CMD7 SELECT_CARD RCA %u\n",
++	    se.rca);
++	error = sdhci_select_card(se.rca);
++	if (error) {
++		printf("SANTONI SDHCI: enumeration: CMD7 failed (%d)\n", error);
++		return error;
++	}
++	printf("SANTONI SDHCI: enumeration: card selected (TRAN)\n");
++
++	printf("SANTONI SDHCI: enumeration: CMD8 SEND_EXT_CSD "
++	    "(512-byte read at 400 kHz)\n");
++	dma_sync(SDHCI_BLOCK, TRUE);
++	error = sdhci_read_pio(8, 0, 1, (void *)(se.dma + DMA_BOUNCE));
++	if (error) {
++		printf("SANTONI SDHCI: enumeration: CMD8 failed (%d)\n", error);
++		return error;
++	}
++	dma_sync(SDHCI_BLOCK, TRUE);
++	memcpy(&sec_count, (const void *)(se.dma + DMA_BOUNCE + 212), 4);
++	if (sec_count == 0) {
++		printf("SANTONI SDHCI: enumeration: EXT_CSD SEC_COUNT is 0; "
++		    "CMD8 data is not trustworthy, not switching the bus\n");
++		return EIO;
++	}
++	se.sec_count = sec_count;
++	printf("SANTONI SDHCI: enumeration: EXT_CSD SEC_COUNT %u "
++	    "(%llu MiB)\n", sec_count,
++	    (unsigned long long)((uint64_t)sec_count * SDHCI_BLOCK >> 20));
++
++	printf("SANTONI SDHCI: enumeration: switch GCC to 25 MHz\n");
++	error = sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_25M]);
++	if (error) {
++		printf("SANTONI SDHCI: enumeration: 25 MHz failed (%d)\n",
++		    error);
++		return error;
++	}
++	printf("SANTONI SDHCI: enumeration: CLOCK_CONTROL 0x%04x "
++	    "HOST_CONTROL 0x%02x HOST_CONTROL2 0x%04x\n",
++	    hc_rd16(SDHCI_CLOCK_CONTROL), hc_rd8(SDHCI_HOST_CONTROL),
++	    hc_rd16(SDHCI_HOST_CONTROL2));
++	sdhci_clock_output();
++
++	error = sdhci_switch_ext_csd(EXT_CSD_BUS_WIDTH,
++	    EXT_CSD_BUS_WIDTH_8, SDHCI_CTRL_8BITBUS, SDHCI_CTRL_BUS_MASK,
++	    "BUS_WIDTH=8");
++	if (error) {
++		return error;
++	}
++
++	error = sdhci_switch_ext_csd(EXT_CSD_HS_TIMING,
++	    EXT_CSD_TIMING_HS, SDHCI_CTRL_HISPD, 0, "HS_TIMING=1");
++	if (error) {
++		return error;
++	}
++
++	se.enumerated = true;
++	printf("SANTONI SDHCI: enumeration complete: 25 MHz, 8-bit, "
++	    "high-speed\n");
++	return 0;
++}
++
++/*
 + * The bootloader does not necessarily hand the card over in Transfer state:
 + * LK deselects before sleeping it, so Standby (3) and Sleep (5) are both
 + * plausible. Repair with the one command that fits and re-check; each branch
@@ -1176,13 +1877,6 @@ new file mode 100644
 +		printf("SANTONI SDHCI: card state %u (not TRAN), R1 0x%08x\n",
 +		    state, *r1);
 +		if (state == 3) {
-+			if (!se.have_cid_csd &&
-+			    sdhci_read_response128(10, se.rca << 16, se.cid) == 0 &&
-+			    sdhci_read_response128(9, se.rca << 16, se.csd) == 0) {
-+				se.have_cid_csd = true;
-+			} else if (!se.have_cid_csd) {
-+				(void)sdhci_reset_paths();
-+			}
 +			printf("SANTONI SDHCI: selecting RCA %u (CMD7)\n",
 +			    se.rca);
 +			if (sdhci_select_card(se.rca) != 0) {
@@ -1228,6 +1922,22 @@ new file mode 100644
 +	uint32_t r1 = 0;
 +	int error = ETIMEDOUT;
 +	unsigned i;
++
++	/*
++	 * Enumeration already selected the card and moved it to 25 MHz/8-bit/
++	 * high-speed. The ladder below is for LK's 400 kHz hand-off. If CMD13
++	 * fails now, do not rebuild the 1-bit legacy path: the card would still
++	 * be driving eight data bits, so any later read would be garbage.
++	 */
++	if (se.enumerated) {
++		error = sdhci_send_status(se.rca, &r1);
++		if (!error) {
++			return sdhci_restore_state(&r1);
++		}
++		printf("SANTONI SDHCI: post-enumeration CMD13 failed (%d); "
++		    "not downgrading the card bus\n", error);
++		return ENXIO;
++	}
 +
 +	for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
 +		error = sdhci_send_status(candidates[i], &r1);
@@ -1313,125 +2023,77 @@ new file mode 100644
 +	return ENXIO;
 +}
 +
-+static void
-+sdhci_switch_to_hs_sdr(bool lower_gcc, bool bus_1bit)
-+{
-+	uint32_t r1 = 0;
-+
-+	if (lower_gcc) {
-+		if (!se.gcc) {
-+			se.gcc = ml_io_map(0x01842000u, 0x1000u);
-+		}
-+		if (se.gcc) {
-+			uint32_t old_cfg = *(volatile uint32_t *)(se.gcc + 0x08);
-+			uint32_t new_cfg = (old_cfg & ~0x1fu) | 0x1fu;
-+			if (old_cfg != new_cfg) {
-+				*(volatile uint32_t *)(se.gcc + 0x08) = new_cfg;
-+				*(volatile uint32_t *)(se.gcc + 0x04) |= 0x1u;
-+				for (int i = 0; i < 1000; i++) {
-+					if (!(*(volatile uint32_t *)(se.gcc + 0x04) & 0x1u)) {
-+						break;
-+					}
-+					delay(1);
-+				}
-+				printf("SANTONI SDHCI: GCC CFG_RCGR 0x%08x -> 0x%08x (same PLL /16)\n",
-+				    old_cfg, *(volatile uint32_t *)(se.gcc + 0x08));
-+			}
-+		}
-+	}
-+
-+	/*
-+	 * LK puts the card to sleep in HS200/HS400 and powers down the DLL.
-+	 * Switch the card to High-Speed SDR via CMD6 (CMD line is always SDR)
-+	 * and match the host bus width.
-+	 */
-+	(void)sdhci_cmd(6, 0x03b90100u, 0,
-+	    SDHCI_CMD_RESP_SHORT_BUSY | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, NULL);
-+	(void)sdhci_reset_paths();
-+	hc_wr16(SDHCI_HOST_CONTROL2, se.saved_hc2);
-+	hc_wr8(SDHCI_HOST_CONTROL, bus_1bit ? 0u : SDHCI_CTRL_8BITBUS);
-+	(void)sdhci_send_status(se.rca, &r1);
-+	(void)sdhci_cmd(6, bus_1bit ? 0x03b70000u : 0x03b70200u, 0,
-+	    SDHCI_CMD_RESP_SHORT_BUSY | SDHCI_CMD_CRC | SDHCI_CMD_INDEX, NULL);
-+	(void)sdhci_reset_paths();
-+	(void)sdhci_send_status(se.rca, &r1);
-+	printf("SANTONI SDHCI: switched card to %s HS SDR (R1 0x%08x)\n",
-+	    bus_1bit ? "1-bit" : "8-bit", r1);
-+}
-+
++/*
++ * Verify that the 25 MHz 8-bit High-Speed switch is functionally working
++ * across the 8 data lines (DAT[7:0]) by re-reading EXT_CSD (CMD8) and
++ * verifying that SEC_COUNT and HS_TIMING match expectations.
++ *
++ * (Note: Per JEDEC JESD84-B51, EXT_CSD[183] BUS_WIDTH is write-only and reads
++ * back 0x00, so we check EXT_CSD[185] HS_TIMING == 1 and SEC_COUNT).
++ *
++ * If 8-bit High-Speed sampling fails, fall back to legacy edge timing
++ * (HS_TIMING=0) or 4-bit bus width.
++ */
 +static int
-+sdhci_card_check(void)
++sdhci_verify_highspeed_bus(uint32_t expected_sec_count)
 +{
-+	uint32_t cid[4] = { 0 }, csd[4] = { 0 };
-+	uint32_t sec_count = 0;
-+	char pnm[7];
++	uint32_t verify_sec_count = 0;
++	uint8_t hs_timing = 0;
 +	int error;
 +
-+	error = sdhci_claim_card();
-+	if (error) {
-+		return error;
-+	}
-+
-+	if (se.have_cid_csd) {
-+		memcpy(cid, se.cid, sizeof(cid));
-+		memcpy(csd, se.csd, sizeof(csd));
-+	} else {
-+		error = sdhci_read_response128(10, se.rca << 16, cid);
-+		if (error) {
-+			(void)sdhci_reset_paths();
-+		}
-+		error = sdhci_read_response128(9, se.rca << 16, csd);
-+		if (error) {
-+			(void)sdhci_reset_paths();
-+		}
-+	}
-+
-+	/*
-+	 * eMMC CID (JESD84-B51): MID[127:120], CBX[119:112], OID[111:104],
-+	 * PNM[103:56] (6 ASCII), PRV[55:48], PSN[47:16], MDT[15:8].
-+	 */
-+	pnm[0] = (char)(cid[0] & 0xff);
-+	pnm[1] = (char)(cid[1] >> 24);
-+	pnm[2] = (char)(cid[1] >> 16);
-+	pnm[3] = (char)(cid[1] >> 8);
-+	pnm[4] = (char)cid[1];
-+	pnm[5] = (char)(cid[2] >> 24);
-+	pnm[6] = 0;
-+	for (int i = 0; i < 6; i++) {
-+		if (pnm[i] < 0x20 || pnm[i] > 0x7e) {
-+			pnm[i] = '.';
-+		}
-+	}
-+	printf("SANTONI SDHCI: eMMC MID 0x%02x CBX 0x%02x OID 0x%02x "
-+	    "PNM \"%s\" rev %u.%u S/N 0x%08x MDT 0x%02x CSD 0x%08x\n",
-+	    (cid[0] >> 24) & 0xff, (cid[0] >> 16) & 0xff,
-+	    (cid[0] >> 8) & 0xff, pnm, (cid[2] >> 20) & 0xf,
-+	    (cid[2] >> 16) & 0xf,
-+	    ((cid[2] & 0xffffu) << 16) | (cid[3] >> 16),
-+	    (cid[3] >> 8) & 0xff, csd[0]);
-+
-+	/* Extended CSD (CMD8): SEC_COUNT is the last 32-bit little-endian
-+	 * field at offset 212, in 512-byte units. */
-+	sdhci_switch_to_hs_sdr(true, false);
++	/* Re-read EXT_CSD (CMD8) at 25 MHz 8-bit High-Speed to exercise DAT[7:0] */
 +	dma_sync(SDHCI_BLOCK, TRUE);
 +	error = sdhci_read_pio(8, 0, 1, (void *)(se.dma + DMA_BOUNCE));
-+	if (error) {
-+		sdhci_switch_to_hs_sdr(false, true);
-+		error = sdhci_read_pio(8, 0, 1, (void *)(se.dma + DMA_BOUNCE));
-+	}
-+	if (error) {
-+		printf("SANTONI SDHCI: no extended CSD (%d), continuing\n", error);
-+	} else {
++	if (error == 0) {
 +		dma_sync(SDHCI_BLOCK, TRUE);
-+		memcpy(&sec_count, (const void *)(se.dma + DMA_BOUNCE + 212), 4);
++		memcpy(&verify_sec_count, (const void *)(se.dma + DMA_BOUNCE + 212), 4);
++		hs_timing = *(const uint8_t *)(se.dma + DMA_BOUNCE + 185);
++
++		if (verify_sec_count == expected_sec_count && hs_timing == 1) {
++			printf("SANTONI SDHCI: DAT[7:0] 8-bit HS verified "
++			    "(SEC_COUNT %u, HS_TIMING %u)\n",
++			    verify_sec_count, hs_timing);
++			return 0;
++		}
++		printf("SANTONI SDHCI: EXT_CSD mismatch at 8-bit HS (got %u vs %u, HS=%u)\n",
++		    verify_sec_count, expected_sec_count, hs_timing);
++	} else {
++		printf("SANTONI SDHCI: EXT_CSD read failed at 8-bit HS (%d)\n", error);
 +	}
-+	if (sec_count) {
-+		printf("SANTONI SDHCI: eMMC 5.1, %llu MiB (%u x 512-byte sectors)\n",
-+		    (unsigned long long)((uint64_t)sec_count * SDHCI_BLOCK >> 20),
-+		    sec_count);
++
++	/* Fallback 1: Disable Host High-Speed edge mode & revert card HS_TIMING=0 */
++	printf("SANTONI SDHCI: rolling back HS_TIMING to legacy edge at 25 MHz\n");
++	(void)sdhci_switch_ext_csd(EXT_CSD_HS_TIMING, 0, 0, SDHCI_CTRL_HISPD, "HS_TIMING=0");
++
++	dma_sync(SDHCI_BLOCK, TRUE);
++	error = sdhci_read_pio(8, 0, 1, (void *)(se.dma + DMA_BOUNCE));
++	if (error == 0) {
++		dma_sync(SDHCI_BLOCK, TRUE);
++		memcpy(&verify_sec_count, (const void *)(se.dma + DMA_BOUNCE + 212), 4);
++		if (verify_sec_count == expected_sec_count) {
++			printf("SANTONI SDHCI: DAT[7:0] 8-bit legacy edge verified (SEC_COUNT %u)\n",
++			    verify_sec_count);
++			return 0;
++		}
 +	}
-+	se.sec_count = sec_count;
-+	return 0;
++
++	/* Fallback 2: Drop from 8-bit to 4-bit bus width */
++	printf("SANTONI SDHCI: rolling back bus width to 4-bit\n");
++	(void)sdhci_switch_ext_csd(EXT_CSD_BUS_WIDTH, EXT_CSD_BUS_WIDTH_4,
++	    SDHCI_CTRL_4BITBUS, SDHCI_CTRL_BUS_MASK, "BUS_WIDTH=4");
++
++	dma_sync(SDHCI_BLOCK, TRUE);
++	error = sdhci_read_pio(8, 0, 1, (void *)(se.dma + DMA_BOUNCE));
++	if (error == 0) {
++		dma_sync(SDHCI_BLOCK, TRUE);
++		memcpy(&verify_sec_count, (const void *)(se.dma + DMA_BOUNCE + 212), 4);
++		if (verify_sec_count == expected_sec_count) {
++			printf("SANTONI SDHCI: 4-bit bus verified (SEC_COUNT %u)\n",
++			    verify_sec_count);
++			return 0;
++		}
++	}
++	return EIO;
 +}
 +
 +static int
@@ -1446,7 +2108,7 @@ new file mode 100644
 +		    se.sec_count);
 +		return EINVAL;
 +	}
-+	return sdhci_read_pio(18, (uint32_t)lba, count, buf);
++	return sdhci_read_pio(count == 1 ? 17 : 18, (uint32_t)lba, count, buf);
 +}
 +
 +static int
@@ -1721,6 +2383,17 @@ new file mode 100644
 +	return 0;
 +}
 +
++/*
++ * Is this a kernel VA? buf_map() returns bp->b_datap unchanged for a
++ * non-clustered buffer, so a B_PHYS buffer carries the (user) address that
++ * physio() put there. Kernel VAs live in the high canonical half on arm64.
++ */
++static inline bool
++santoni_kernel_address(caddr_t addr)
++{
++	return (uintptr_t)addr >= VM_MIN_KERNEL_ADDRESS;
++}
++
 +static void
 +santoni_sdhci_strategy(buf_t bp)
 +{
@@ -1730,6 +2403,7 @@ new file mode 100644
 +	uint32_t count = buf_count(bp);
 +	uint64_t part_bytes = se.nblocks * SDHCI_BLOCK;
 +	bool rd = (buf_flags(bp) & B_READ) != 0;
++	bool user;
 +
 +	buf_setresid(bp, count);
 +	if (!rd && !se.writable) {
@@ -1748,7 +2422,19 @@ new file mode 100644
 +		goto done;
 +	}
 +
-+	lck_mtx_lock(&santoni_sdhci_lock);
++	/*
++	 * Normal VFS I/O passes kernel-mapped buffers (or UPL-backed B_CLUSTER
++	 * buffers), for which memcpy() is correct. A B_PHYS buffer without
++	 * B_CLUSTER is different: physio() only vslock()s the pages and leaves
++	 * a raw user VA in b_datap. Such a page can still be mapped read-only
++	 * with PP_ATTR_MODFAULT, so an EL1 store is a permission fault that
++	 * handle_kernel_abort() cannot recover (it looks the address up in
++	 * kernel_map). Use copyin()/copyout() so the copyio recovery entry and
++	 * the user pmap fault path are used instead.
++	 */
++	user = (buf_flags(bp) & B_PHYS) != 0 &&
++	    !santoni_kernel_address(vaddr);
++
 +	for (uint32_t done = 0; done < count;) {
 +		uint64_t pos = off + done;
 +		uint64_t lba = pos / SDHCI_BLOCK;
@@ -1756,37 +2442,62 @@ new file mode 100644
 +		uint32_t want = MIN(count - done, (uint32_t)BOUNCE_SIZE - skip);
 +		uint32_t blocks = (skip + want + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
 +		char *bounce = (char *)(se.dma + DMA_BOUNCE);
++		bool partial = skip || (want % SDHCI_BLOCK);
 +
++		/*
++		 * Kernel buffers are copied under the controller lock: the
++		 * bounce buffer (se.dma + DMA_BOUNCE) is shared by every
++		 * caller, so a read/write pair that released the lock between
++		 * santoni_sdhci_*_blocks() and memcpy() could be interleaved
++		 * with another VFS request and move the wrong page.
++		 *
++		 * User buffers (B_PHYS without B_CLUSTER) must not be touched
++		 * under the lock: copyin()/copyout() can fault, and the fault
++		 * may page in through the root filesystem, which re-enters
++		 * strategy() and deadlocks on this non-recursive lock.
++		 */
 +		if (rd) {
++			lck_mtx_lock(&santoni_sdhci_lock);
 +			error = santoni_sdhci_read_blocks(se.first_block + lba,
 +			    blocks, bounce);
-+			if (!error) {
-+				if ((uintptr_t)vaddr < 0xffffff0000000000ULL) {
-+					error = copyout(bounce + skip,
-+					    (user_addr_t)(uintptr_t)(vaddr + done),
-+					    want);
-+				} else {
-+					memcpy(vaddr + done, bounce + skip, want);
++			if (!error && !user) {
++				memcpy(vaddr + done, bounce + skip, want);
++			}
++			lck_mtx_unlock(&santoni_sdhci_lock);
++			if (!error && user) {
++				error = copyout(bounce + skip,
++				    (user_addr_t)(vaddr + done), want);
++			}
++		} else if (user) {
++			if (partial) {
++				lck_mtx_lock(&santoni_sdhci_lock);
++				error = santoni_sdhci_read_blocks(se.first_block + lba,
++				    blocks, bounce);
++				lck_mtx_unlock(&santoni_sdhci_lock);
++				if (error) {
++					break;
 +				}
 +			}
++			error = copyin((user_addr_t)(vaddr + done),
++			    bounce + skip, want);
++			if (!error) {
++				lck_mtx_lock(&santoni_sdhci_lock);
++				error = santoni_sdhci_write_blocks(
++				    se.first_block + lba, blocks, bounce);
++				lck_mtx_unlock(&santoni_sdhci_lock);
++			}
 +		} else {
-+			if (skip || (want % SDHCI_BLOCK)) {
++			lck_mtx_lock(&santoni_sdhci_lock);
++			if (partial) {
 +				error = santoni_sdhci_read_blocks(se.first_block + lba,
 +				    blocks, bounce);
 +			}
 +			if (!error) {
-+				if ((uintptr_t)vaddr < 0xffffff0000000000ULL) {
-+					error = copyin(
-+					    (user_addr_t)(uintptr_t)(vaddr + done),
-+					    bounce + skip, want);
-+				} else {
-+					memcpy(bounce + skip, vaddr + done, want);
-+				}
-+				if (!error) {
-+					error = santoni_sdhci_write_blocks(
-+					    se.first_block + lba, blocks, bounce);
-+				}
++				memcpy(bounce + skip, vaddr + done, want);
++				error = santoni_sdhci_write_blocks(
++				    se.first_block + lba, blocks, bounce);
 +			}
++			lck_mtx_unlock(&santoni_sdhci_lock);
 +		}
 +		if (error) {
 +			break;
@@ -1794,7 +2505,6 @@ new file mode 100644
 +		done += want;
 +		buf_setresid(bp, count - done);
 +	}
-+	lck_mtx_unlock(&santoni_sdhci_lock);
 +	buf_unmap(bp);
 +
 +done:
@@ -1833,6 +2543,20 @@ new file mode 100644
 +	case DKIOCISWRITABLE:
 +		*f = se.writable ? 1 : 0;
 +		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE:
++		/*
++		 * Polled PIO: a write returns only after the card's data
++		 * transfer and AUTO_CMD12 complete, so there is no write cache
++		 * to flush and no barrier to wait for.
++		 */
++		return 0;
++	case DKIOCISSOLIDSTATE:
++		*f = 1;
++		return 0;
++	case DKIOCGETFEATURES:
++		*f = DK_FEATURE_BARRIER;
++		return 0;
 +	case DKIOCGETMAXBLOCKCOUNTREAD:
 +		*o = BOUNCE_SIZE / se.secsize;
 +		return 0;
@@ -1862,29 +2586,127 @@ new file mode 100644
 +	return santoni_sdhci_ioctl(dev, cmd, data, flag, p, 1);
 +}
 +
++/*
++ * d_psize is in 512-byte (DEV_BSIZE) units for the raw device, not in
++ * se.secsize units: svc, the buffer cache and the boot code size the device
++ * from this value, so returning block count scaled by the current logical
++ * sector size under-reports the partition after any DKIOCSETBLOCKSIZE.
++ */
 +static int
 +santoni_sdhci_psize(__unused dev_t dev)
 +{
 +	return se.ready ?
-+	       (int)MIN(se.nblocks * SDHCI_BLOCK / se.secsize, (uint64_t)INT_MAX) :
++	       (int)MIN(se.nblocks, (uint64_t)INT_MAX) :
 +	       -1;
 +}
 +
++/*
++ * Character-device transfers use a private kernel bounce buffer and
++ * uiomove(), never physio()/buf_map(). physio() only vslock()s the user
++ * range and passes the raw user VA to strategy(); a freshly wired anonymous
++ * page may still be mapped read-only with PP_ATTR_MODFAULT, and the first
++ * store into it from EL1 is a permission fault (ESR DFSC 0x0f). There is no
++ * copyio recovery entry for a plain kernel memcpy(), so handle_kernel_abort()
++ * resolves the address in kernel_map and panics. uiomove() uses copyin()/
++ * copyout(), which have a recovery entry and take the user pmap fault path.
++ *
++ * The controller bounce buffer (se.dma) is shared with strategy() and the log
++ * flusher, so allocate a bounce per call and never hold santoni_sdhci_lock
++ * across uiomove(): a user fault can page in through the root filesystem and
++ * re-enter this driver.
++ */
 +static int
-+santoni_sdhci_read(dev_t dev, struct uio *uio, __unused int ioflag)
++santoni_sdhci_uio(struct uio *uio, bool rd)
 +{
-+	return physio(santoni_sdhci_strategy, NULL, dev, B_READ, minphys, uio,
-+	    (int)se.secsize);
++	uint64_t part_bytes = se.nblocks * SDHCI_BLOCK;
++	vm_offset_t bounce = 0;
++	vm_size_t bsize;
++	int error = 0;
++
++	if (!se.ready) {
++		return ENXIO;
++	}
++	if (uio_resid(uio) <= 0) {
++		return 0;
++	}
++
++	bsize = (vm_size_t)MIN((uint64_t)uio_resid(uio) + SDHCI_BLOCK,
++	    (uint64_t)BOUNCE_SIZE);
++	bsize = roundup(bsize, SDHCI_BLOCK);
++	if (kmem_alloc(kernel_map, &bounce, bsize, KMA_DATA,
++	    VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++
++	while (uio_resid(uio) > 0) {
++		off_t uoff = uio_offset(uio);
++		uint64_t pos, left;
++		uint32_t skip, want, blocks;
++		char *buf = (char *)bounce;
++
++		if (uoff < 0 || (uint64_t)uoff >= part_bytes) {
++			break;                  /* EOF: short transfer */
++		}
++		pos = (uint64_t)uoff;
++		left = MIN((uint64_t)uio_resid(uio), part_bytes - pos);
++		skip = (uint32_t)(pos % SDHCI_BLOCK);
++		want = (uint32_t)MIN(left, (uint64_t)(BOUNCE_SIZE - skip));
++		blocks = (skip + want + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
++
++		if (rd) {
++			lck_mtx_lock(&santoni_sdhci_lock);
++			error = santoni_sdhci_read_blocks(se.first_block +
++			    pos / SDHCI_BLOCK, blocks, buf);
++			lck_mtx_unlock(&santoni_sdhci_lock);
++			if (error) {
++				break;
++			}
++			error = uiomove(buf + skip, (int)want, uio);
++		} else {
++			if (!se.writable) {
++				error = EROFS;
++				break;
++			}
++			if (skip || (want % SDHCI_BLOCK)) {
++				lck_mtx_lock(&santoni_sdhci_lock);
++				error = santoni_sdhci_read_blocks(se.first_block +
++				    pos / SDHCI_BLOCK, blocks, buf);
++				lck_mtx_unlock(&santoni_sdhci_lock);
++				if (error) {
++					break;
++				}
++			}
++			error = uiomove(buf + skip, (int)want, uio);
++			if (error) {
++				break;
++			}
++			lck_mtx_lock(&santoni_sdhci_lock);
++			error = santoni_sdhci_write_blocks(se.first_block +
++			    pos / SDHCI_BLOCK, blocks, buf);
++			lck_mtx_unlock(&santoni_sdhci_lock);
++		}
++		if (error) {
++			break;
++		}
++	}
++
++	kmem_free(kernel_map, bounce, bsize);
++	return error;
 +}
 +
 +static int
-+santoni_sdhci_write(dev_t dev, struct uio *uio, __unused int ioflag)
++santoni_sdhci_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return santoni_sdhci_uio(uio, true);
++}
++
++static int
++santoni_sdhci_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 +{
 +	if (!se.writable) {
 +		return EROFS;
 +	}
-+	return physio(santoni_sdhci_strategy, NULL, dev, B_WRITE, minphys, uio,
-+	    (int)se.secsize);
++	return santoni_sdhci_uio(uio, false);
 +}
 +
 +static const struct bdevsw santoni_sdhci_bdevsw = {
@@ -1941,6 +2763,16 @@ new file mode 100644
 +	se.secsize = DEV_BSIZE;
 +
 +	se.regs = ml_io_map(reg[0], reg[1]);
++	/*
++	 * Only the GCC page holding sdcc1_apps_clk_src is needed (CMD_RCGR
++	 * 0x42004 through CBCR 0x42018). Map it separately from the HC window;
++	 * both live in device memory and are accessed uncached.
++	 */
++	se.gcc = ml_io_map(GCC_SDCC1_APPS_PHYS, GCC_SDCC1_APPS_SIZE);
++	if (se.gcc == 0) {
++		printf("SANTONI SDHCI: no mapping for GCC sdcc1_apps\n");
++		return ENXIO;
++	}
 +	if (kmem_alloc_contig(kernel_map, &se.dma, BOUNCE_SIZE, PAGE_MASK, 0, 0,
 +	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
 +	    KERN_SUCCESS) {
@@ -1956,7 +2788,7 @@ new file mode 100644
 +	lck_mtx_lock(&santoni_sdhci_lock);
 +	error = sdhci_take_over();
 +	if (!error) {
-+		error = sdhci_card_check();
++		error = sdhci_verify_highspeed_bus(se.sec_count);
 +	}
 +	if (!error) {
 +		error = santoni_sdhci_find_partition(se.part);
