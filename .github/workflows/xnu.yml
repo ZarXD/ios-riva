@@ -19,6 +19,8 @@ on:
     branches: [main, santoni, riva]
     paths:
       - "xnu/patches/**"
+      - "tests/**"
+      - "shim/**"
       - ".github/workflows/xnu.yml"
 
 
